@@ -1,0 +1,341 @@
+import json
+
+import pytest
+
+from hubclient import auth
+
+pytestmark = pytest.mark.unit
+
+
+class Response:
+    def __init__(self, status=200, headers=None, body=b""):
+        self.status = status
+        self.headers = headers or {}
+        self.body = body
+
+
+class Http:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    async def request(self, *args):
+        self.calls.append(args)
+        return self.responses.pop(0)
+
+
+def cookie_response(value="test-xsrf", attributes=""):
+    return Response(200, {"set-cookie": [f"_xsrf={value}{attributes}"]})
+
+
+def api_response(status, payload, content_type="application/json"):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return Response(status, {"content-type": content_type}, body)
+
+
+async def test_verify_token_accepts_authenticated_identity_and_permissions():
+    http = Http(
+        [
+            api_response(200, {"identity": {"username": "alice"}, "permissions": {}}),
+        ]
+    )
+
+    await auth.verify_token(http, "https://host.test/user/alice", "secret-token")
+
+    assert http.calls == [
+        (
+            "GET",
+            "https://host.test/user/alice/api/me",
+            {"Authorization": "token secret-token", "Accept": "application/json"},
+        )
+    ]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_verify_token_confirms_jupyter_json_rejection(status):
+    http = Http([api_response(status, {"message": "Forbidden", "reason": None})])
+
+    with pytest.raises(auth.TokenRejected, match=f"HTTP {status}"):
+        await auth.verify_token(http, "https://host.test", "bad-token")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_verify_token_does_not_trust_non_json_rejection(status):
+    http = Http([Response(status, {"content-type": "text/html"}, b"denied")])
+
+    with pytest.raises(auth.TokenValidationError) as caught:
+        await auth.verify_token(http, "https://host.test", "token")
+    assert not isinstance(caught.value, auth.TokenRejected)
+
+
+@pytest.mark.parametrize("payload", [b"{", {}, {"reason": None}])
+async def test_verify_token_does_not_trust_malformed_json_rejection(payload):
+    http = Http([api_response(403, payload)])
+
+    with pytest.raises(auth.TokenValidationError) as caught:
+        await auth.verify_token(http, "https://host.test", "token")
+    assert not isinstance(caught.value, auth.TokenRejected)
+
+
+@pytest.mark.parametrize("status", [404, 405])
+async def test_verify_token_requires_jupyter_server_2(status):
+    http = Http([Response(status)])
+
+    with pytest.raises(auth.TokenValidationError, match=r"Jupyter Server 2\.0"):
+        await auth.verify_token(http, "https://host.test", "token")
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (Response(302, {"location": "/elsewhere"}), "redirect"),
+        (Response(503), "HTTP 503"),
+        (api_response(200, b"{"), "invalid JSON"),
+        (api_response(200, {}), "identity and permissions"),
+        (api_response(200, {"identity": {}, "permissions": {}}), "identity and permissions"),
+        (api_response(200, {"identity": {}, "permissions": []}), "identity and permissions"),
+        (Response(200, {"content-type": "text/html"}, b"login"), "application/json"),
+    ],
+)
+async def test_verify_token_preserves_token_for_inconclusive_response(response, message):
+    with pytest.raises(auth.TokenValidationError, match=message):
+        await auth.verify_token(Http([response]), "https://host.test", "token")
+
+
+def test_auth_headers_puts_token_in_authorization_header():
+    result = auth.headers("secret-token", "test-xsrf")
+    assert result["Authorization"] == "token secret-token"
+
+
+def test_auth_headers_puts_xsrf_in_cookie_header():
+    result = auth.headers("secret-token", "test-xsrf")
+    assert result["Cookie"] == "_xsrf=test-xsrf"
+
+
+async def test_xsrf_extracts_cookie_value():
+    http = Http([cookie_response("abc=def")])
+    assert await auth.xsrf_cookie(http, "https://host.test/base", "token") == "abc=def"
+
+
+async def test_xsrf_removes_cookie_attributes():
+    http = Http([cookie_response("abc", "; Path=/; Secure; HttpOnly")])
+    assert await auth.xsrf_cookie(http, "https://host.test/base", "token") == "abc"
+
+
+async def test_xsrf_rejects_response_with_only_unrelated_cookies():
+    http = Http([Response(200, {"set-cookie": ["session=one", "theme=dark"]})])
+    with pytest.raises(RuntimeError, match="did not return an _xsrf cookie"):
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+
+
+async def test_xsrf_skips_unrelated_cookie_before_valid_cookie():
+    response = Response(
+        200,
+        {"set-cookie": ["session=one; Path=/", "_xsrf=valid; Path=/"]},
+    )
+    assert await auth.xsrf_cookie(Http([response]), "https://host.test", "token") == "valid"
+
+
+async def assert_redirect_status_is_followed(status):
+    http = Http(
+        [
+            Response(status, {"location": "next"}),
+            cookie_response(),
+        ]
+    )
+    result = await auth.xsrf_cookie(http, "https://host.test/base", "token")
+    assert result == "test-xsrf"
+    assert [call[1] for call in http.calls] == [
+        "https://host.test/base/",
+        "https://host.test/base/next",
+    ]
+
+
+async def test_xsrf_rejects_redirect_to_another_host():
+    http = Http(
+        [
+            Response(302, {"location": "https://evil.test/steal"}),
+            cookie_response(),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="another host"):
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+    assert [call[1] for call in http.calls] == ["https://host.test/base/"]
+
+
+async def test_xsrf_follows_301_redirect():
+    await assert_redirect_status_is_followed(301)
+
+
+async def test_xsrf_follows_302_redirect():
+    await assert_redirect_status_is_followed(302)
+
+
+async def test_xsrf_follows_303_redirect():
+    await assert_redirect_status_is_followed(303)
+
+
+async def test_xsrf_follows_307_redirect():
+    await assert_redirect_status_is_followed(307)
+
+
+async def test_xsrf_follows_308_redirect():
+    await assert_redirect_status_is_followed(308)
+
+
+async def test_xsrf_rejects_four_redirects_at_limit():
+    http = Http([Response(302, {"location": f"step-{index}"}) for index in range(4)])
+    with pytest.raises(RuntimeError, match="redirect limit exceeded"):
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+    assert len(http.calls) == 4
+
+
+async def test_xsrf_rejects_redirect_without_location():
+    http = Http([Response(302)])
+    with pytest.raises(RuntimeError, match="redirect without Location"):
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+    assert len(http.calls) == 1
+
+
+async def test_xsrf_rejects_success_response_without_xsrf_cookie():
+    http = Http([Response(200)])
+    with pytest.raises(RuntimeError, match="did not return an _xsrf cookie"):
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+
+
+async def test_xsrf_rejects_empty_cookie_value():
+    http = Http([cookie_response("")])
+    with pytest.raises(RuntimeError, match="empty _xsrf cookie"):
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+
+
+async def test_xsrf_reports_http_403():
+    http = Http([Response(403)])
+    with pytest.raises(auth.HttpStatusError, match="HTTP 403") as caught:
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+    assert caught.value.status == 403
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_xsrf_does_not_decide_token_rejection_from_status(status):
+    http = Http([Response(status)])
+    with pytest.raises(auth.HttpStatusError) as caught:
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+    assert caught.value.status == status
+    assert not isinstance(caught.value, auth.TokenRejected)
+
+
+async def test_xsrf_server_error_is_not_token_rejected():
+    http = Http([Response(500)])
+    with pytest.raises(RuntimeError) as caught:
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+    assert not isinstance(caught.value, auth.TokenRejected)
+
+
+async def test_xsrf_reports_http_500():
+    http = Http([Response(500)])
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        await auth.xsrf_cookie(http, "https://host.test/base", "token")
+
+
+async def test_xsrf_preserves_configured_base_path():
+    http = Http([cookie_response()])
+    await auth.xsrf_cookie(http, "https://host.test/user/alice", "token")
+    assert http.calls[0][1] == "https://host.test/user/alice/"
+
+
+async def test_xsrf_does_not_duplicate_trailing_slash():
+    http = Http([cookie_response()])
+    await auth.xsrf_cookie(http, "https://host.test/user/alice/", "token")
+    assert http.calls[0][1] == "https://host.test/user/alice/"
+
+
+async def test_xsrf_sends_token_only_in_header_never_in_url():
+    token = "top-secret-token"
+    http = Http(
+        [
+            Response(302, {"location": "next?state=public"}),
+            cookie_response(),
+        ]
+    )
+    await auth.xsrf_cookie(http, "https://host.test/base", token)
+    assert all(token not in call[1] for call in http.calls)
+    assert all(call[2] == {"Authorization": f"token {token}"} for call in http.calls)
+
+
+# --- start_server: ask the hub to start the user's server ---
+
+HUB_BASE = "https://host.test/user/alice"
+START_URL = "https://host.test/hub/api/users/alice/server"
+
+
+@pytest.mark.parametrize("status", [201, 202])
+async def test_start_server_reports_starting(status):
+    http = Http([Response(status)])
+
+    assert await auth.start_server(http, HUB_BASE, "secret-token") == "starting"
+    assert http.calls == [
+        (
+            "POST",
+            START_URL,
+            {
+                "Authorization": "token secret-token",
+                "Accept": "application/json",
+                "Content-Length": "0",
+            },
+        )
+    ]
+
+
+async def test_start_server_reports_running_when_already_running():
+    http = Http([Response(400, body=b'{"message": "Server is already running"}')])
+
+    assert await auth.start_server(http, HUB_BASE, "secret-token") == "running"
+
+
+async def test_start_server_other_400_is_a_validation_error():
+    http = Http([Response(400, body=b'{"message": "bad request"}')])
+
+    with pytest.raises(auth.TokenValidationError, match="HTTP 400"):
+        await auth.start_server(http, HUB_BASE, "secret-token")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_start_server_rejected_token(status):
+    http = Http([Response(status)])
+
+    with pytest.raises(auth.TokenRejected, match=f"HTTP {status}"):
+        await auth.start_server(http, HUB_BASE, "bad-token")
+
+
+@pytest.mark.parametrize("status", [404, 500, 503])
+async def test_start_server_other_status_is_a_validation_error(status):
+    http = Http([Response(status)])
+
+    with pytest.raises(auth.TokenValidationError, match=f"HTTP {status}"):
+        await auth.start_server(http, HUB_BASE, "secret-token")
+
+
+async def test_start_server_wraps_a_transport_failure():
+    class Failing:
+        async def request(self, *args):
+            raise OSError("connection refused")
+
+    with pytest.raises(auth.TokenValidationError, match="could not start the server"):
+        await auth.start_server(Failing(), HUB_BASE, "secret-token")
+
+
+async def test_start_server_requires_a_user_base_url():
+    http = Http([])
+
+    with pytest.raises(auth.TokenValidationError):
+        await auth.start_server(http, "https://host.test", "secret-token")
+    assert http.calls == []
+
+
+async def test_start_server_keeps_the_hub_prefix():
+    http = Http([Response(202)])
+
+    await auth.start_server(http, "https://host.test/jupyter/user/alice/", "secret-token")
+
+    assert http.calls[0][1] == "https://host.test/jupyter/hub/api/users/alice/server"
