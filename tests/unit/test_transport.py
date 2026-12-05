@@ -226,3 +226,15 @@ def test_ensure_transport_builds_the_direct_default_when_none_is_given():
 def test_ensure_transport_builds_the_socks_default_from_the_proxy():
     built = transport.ensure_transport(None, "proxy.test", 1080)
     assert built == transport.ConnectionTransport("proxy.test", 1080)
+
+
+def test_build_ssl_context_none_when_secure():
+    assert transport.build_ssl_context(False) is None
+
+
+def test_build_ssl_context_disables_verification_when_insecure():
+    import ssl
+
+    context = transport.build_ssl_context(True)
+    assert context.check_hostname is False
+    assert context.verify_mode == ssl.CERT_NONE

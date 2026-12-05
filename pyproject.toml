@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hub-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "Small JupyterHub and Jupyter Server API client and command line"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,7 +28,6 @@ classifiers = [
 Homepage = "https://github.com/rolfsimoes/hub-client"
 Repository = "https://github.com/rolfsimoes/hub-client"
 Issues = "https://github.com/rolfsimoes/hub-client/issues"
-Changelog = "https://github.com/rolfsimoes/hub-client/blob/main/CHANGELOG.md"
 
 [project.scripts]
 hub = "hubclient.cli:main"

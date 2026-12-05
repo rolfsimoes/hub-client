@@ -123,3 +123,57 @@ async def test_streaming_upload_rejects_non_sequential_writes():
     await upload.write(0, b"ab")
     with pytest.raises(ContentsError, match="sequential"):
         await upload.write(1, b"c")
+
+
+class _Api:
+    """In-memory contents API: `ops` lists ("put", path, chunk) and ("delete", path)."""
+
+    def __init__(self, fail_chunk=None, fail_delete=False):
+        self.files = {}
+        self.ops = []
+        self.fail_chunk = fail_chunk
+        self.fail_delete = fail_delete
+
+    async def put_chunk(self, path, piece, chunk):
+        self.ops.append(("put", path, chunk))
+        if chunk is not None and chunk == self.fail_chunk:
+            raise ContentsError(500, "PUT /api/contents returned HTTP 500")
+        self.files[path] = bytes(piece)
+
+    async def delete(self, path):
+        self.ops.append(("delete", path))
+        if self.fail_delete:
+            raise ContentsError(500, "DELETE /api/contents returned HTTP 500")
+        self.files.pop(path, None)
+
+
+async def test_abort_reports_a_failed_delete_by_raising_contents_error():
+    """Contract: `StreamingUpload.abort()` raises `ContentsError` when the DELETE fails."""
+    api = _Api(fail_delete=True)
+    upload = StreamingUpload(api, "part.bin")
+    # A chunk is PUT first: with nothing PUT there is nothing to delete.
+    await upload.write(0, b"x" * (CHUNK_SIZE + 1))
+    with pytest.raises(ContentsError):
+        await upload.abort()
+    assert api.ops == [("put", "part.bin", 1), ("delete", "part.bin")], api.ops
+
+
+async def test_abort_sends_at_most_one_delete_after_a_failed_put_and_delete():
+    api = _Api(fail_chunk=1, fail_delete=True)
+    upload = StreamingUpload(api, "part.bin")
+    with pytest.raises(ContentsError):
+        await upload.write(0, b"x" * (CHUNK_SIZE + 1))
+    try:
+        await upload.abort()
+    except ContentsError:
+        pass
+    assert api.ops.count(("delete", "part.bin")) == 1, api.ops
+
+
+async def test_aborting_an_upload_with_nothing_put_sends_no_delete():
+    """Control: aborting an upload with nothing PUT sends nothing and does not raise."""
+    api = _Api(fail_delete=True)
+    upload = StreamingUpload(api, "keep.bin")
+    await upload.write(0, b"x" * 10)
+    await upload.abort()
+    assert api.ops == [], api.ops

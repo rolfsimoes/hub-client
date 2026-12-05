@@ -69,6 +69,10 @@ ALLOWED_INTERNAL = {
     "cli": set(),
 }
 
+# `os` calls that start or replace a process; no module makes them.
+OS_FORBIDDEN = {"system", "fork", "popen"}
+OS_FORBIDDEN_PREFIXES = ("exec", "spawn")
+
 LOOP_ONLY_IN = {
     "open_connection": "transport",
     "start_tls": "transport",
@@ -102,13 +106,15 @@ def _facts(name):
     internals = set()
     bad_internal = []
     private_imports = []
-    aliases = {}  # local alias -> internal module
+    aliases = {}  # local alias -> "os" | internal module
     attrs = []  # (base, attr)
     loop_attrs = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 externals.append((a.name.split(".")[0], a.name))
+                if a.name == "os":
+                    aliases[a.asname or a.name] = "os"
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 targets = _internal_targets(node, modules)
@@ -132,6 +138,9 @@ def _facts(name):
             else:
                 top = (node.module or "").split(".")[0]
                 externals.append((top, node.module or ""))
+                if node.module == "os":
+                    for a in node.names:
+                        attrs.append(("os", a.name))
                 if node.module == "urllib":
                     for a in node.names:
                         externals.append(("urllib", f"urllib.{a.name}"))
@@ -148,6 +157,11 @@ def _facts(name):
         "attrs": attrs,
         "loop_attrs": loop_attrs,
     }
+
+
+def _os_attrs(facts):
+    """Names used from `os`, with local aliases and `from os import ...` resolved."""
+    return [attr for base, attr in facts["attrs"] if facts["aliases"].get(base, base) == "os"]
 
 
 FACTS = {name: _facts(name) for name in _modules()}
@@ -187,6 +201,13 @@ def test_loop_attributes_stay_with_their_owner(name):
     for attr in FACTS[name]["loop_attrs"]:
         owner = LOOP_ONLY_IN.get(attr)
         assert owner in (None, name), f"{name} uses .{attr}(), owned by {owner}"
+
+
+@pytest.mark.parametrize("name", _modules())
+def test_no_module_starts_or_replaces_a_process(name):
+    for attr in _os_attrs(FACTS[name]):
+        assert attr not in OS_FORBIDDEN, f"{name} uses os.{attr}"
+        assert not attr.startswith(OS_FORBIDDEN_PREFIXES), f"{name} uses os.{attr}"
 
 
 def test_every_owners_row_is_used_by_its_owner():
@@ -248,3 +269,51 @@ def test_the_package_imports_only_the_standard_library():
     for name in _modules():
         for top, full in FACTS[name]["externals"]:
             assert top in stdlib, f"{name} imports {full}, which is not in the standard library"
+
+
+def _is_default_transport_call(node):
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name | ast.Attribute)
+        and getattr(node.func, "id", getattr(node.func, "attr", None)) == "ConnectionTransport"
+    )
+
+
+def test_default_transport_fallback_lives_only_in_transport():
+    """transport owns choosing the default when no transport is given."""
+    others = []
+    for name in _modules():
+        if name == "transport":
+            continue
+        for node in ast.walk(_tree(name)):
+            branches = []
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+                branches = node.values
+            elif isinstance(node, ast.IfExp):
+                branches = [node.body, node.orelse]
+            if any(_is_default_transport_call(branch) for branch in branches):
+                others.append(f"{name}:{node.lineno}")
+    assert not others, f"{others} fall back to a default transport; call transport.ensure_transport"
+
+
+def _status_error_classes():
+    """Modules defining a class named *StatusError/*HandshakeError with its own __init__."""
+    found = {}
+    for name in _modules():
+        for node in ast.walk(_tree(name)):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            if not node.name.endswith(("StatusError", "HandshakeError")):
+                continue
+            if any(isinstance(n, ast.FunctionDef) and n.name == "__init__" for n in node.body):
+                found.setdefault(name, []).append(node.name)
+    return found
+
+
+def test_status_carrying_exception_is_defined_only_in_http():
+    assert _status_error_classes() == {"http": ["HttpStatusError"]}
+
+
+def test_auth_may_import_http_and_nothing_else():
+    assert ALLOWED_INTERNAL["auth"] == {"http"}
+    assert FACTS["auth"]["internals"] == {"http"}

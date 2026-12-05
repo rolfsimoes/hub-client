@@ -28,3 +28,5 @@ python3 -m pytest -q
 
 Unit tests only: `python3 -m pytest -m unit -q`. They include `ruff check` and
 `ruff format --check`.
+
+The same checks run in `.github/workflows/check.yml` before every release.
