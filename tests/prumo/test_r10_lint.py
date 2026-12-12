@@ -1,3 +1,7 @@
+# prumo R10: the code passes ruff. Copied from prumo; do not edit here.
+"""The package passes `ruff check` and `ruff format --check` with its own settings."""
+
+import importlib
 import pathlib
 import subprocess
 import sys
@@ -21,7 +25,13 @@ def _ruff(*arguments):
 
 @pytest.fixture(scope="module", autouse=True)
 def _require_ruff():
-    pytest.importorskip("ruff")
+    problem = None
+    try:
+        importlib.import_module("ruff")
+    except ImportError as error:
+        problem = f"ruff is required and cannot be imported: {error}"
+    if problem:
+        pytest.fail(problem, pytrace=False)
 
 
 def test_ruff_check_is_clean():

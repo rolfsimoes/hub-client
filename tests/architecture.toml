@@ -1,0 +1,38 @@
+package = "hubclient"
+pure = [
+    "__future__", "asyncio", "base64", "collections", "contextlib", "dataclasses", "datetime",
+    "enum", "functools", "json", "logging", "os", "re", "stat", "struct", "sys", "time", "types",
+    "typing", "urllib.parse",
+]
+
+[owners]
+argparse = "cli"
+getpass = "cli"
+ssl = "transport"
+socket = "transport"
+
+# Exact internal imports of each module. "__init__" is the package itself.
+[imports]
+"__init__" = []
+auth = ["http", "server"]
+cli = ["http", "mask", "registry", "server", "transport"]
+contents = ["auth", "http", "transport"]
+http = ["transport"]
+mask = []
+registry = []
+server = ["http"]
+transport = []
+
+[restricted]
+# No module starts or replaces a process.
+"os.system" = []
+"os.fork" = []
+"os.popen" = []
+"os.exec*" = []
+"os.spawn*" = []
+# Event loop calls.
+"*.open_connection" = ["transport"]
+"*.start_tls" = ["transport"]
+"*.create_connection" = ["transport"]
+# No module installs a log filter; a leak is fixed at its owner.
+"*.addFilter" = []

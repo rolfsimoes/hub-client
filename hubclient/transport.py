@@ -84,6 +84,35 @@ def _enable_tcp_keepalive(writer) -> None:
         pass
 
 
+class _TlsStreamProtocol(asyncio.Protocol):
+    """Gives the stream protocol of a plain connection the behavior it has over TLS.
+
+    `loop.start_tls` never calls `connection_made` on the protocol it is given, so a
+    `StreamReaderProtocol` made for a plain connection keeps answering EOF as a plain stream does
+    (it returns True). The TLS layer then logs a warning, since it cannot keep a half-closed
+    connection. This wrapper hands every event to the stream protocol and answers EOF with False.
+    """
+
+    def __init__(self, stream_protocol):
+        self._stream_protocol = stream_protocol
+
+    def data_received(self, data):
+        self._stream_protocol.data_received(data)
+
+    def eof_received(self):
+        self._stream_protocol.eof_received()
+        return False
+
+    def connection_lost(self, exc):
+        self._stream_protocol.connection_lost(exc)
+
+    def pause_writing(self):
+        self._stream_protocol.pause_writing()
+
+    def resume_writing(self):
+        self._stream_protocol.resume_writing()
+
+
 @dataclass
 class ConnectionTransport:
     socks_host: str | None = None
@@ -125,7 +154,7 @@ class ConnectionTransport:
             protocol = transport.get_protocol()
             new_transport = await loop.start_tls(
                 transport,
-                protocol,
+                _TlsStreamProtocol(protocol),
                 context,
                 server_hostname=destination_host,
                 ssl_handshake_timeout=self.timeout,

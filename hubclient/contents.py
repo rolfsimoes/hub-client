@@ -118,7 +118,8 @@ class StreamingUpload:
     `ContentsError` and aborts the upload (the SCP bridge only accepts the order
     `scp` uses). A failed chunk PUT aborts the upload too: later writes and
     `finish` raise and send nothing. An aborted upload deletes the partial file
-    only if a PUT was already sent; before that the file was never touched.
+    only if a PUT may have touched it. A first PUT refused with a 4xx status
+    leaves the file untouched, so no DELETE is sent.
 
     With `truncate=False` (an open without FXF_TRUNC), a `finish` with nothing
     written leaves an existing file alone and only creates a missing one.
@@ -175,10 +176,14 @@ class StreamingUpload:
         return self._aborted
 
     async def _put(self, piece, chunk):
+        first = not self._put_sent
         self._put_sent = True
         try:
             await self._api.put_chunk(self.path, piece, chunk)
-        except ContentsError:
+        except ContentsError as error:
+            if first and 400 <= error.status < 500:
+                # The server refused the first PUT: the file was not touched.
+                self._put_sent = False
             # A failed chunk ends the upload: no PUT for this file after it.
             # A failed delete is kept; `abort` raises it.
             self._aborted = True
@@ -192,7 +197,7 @@ class StreamingUpload:
     async def _discard(self):
         """Delete the partial file once; a failed delete raises now and on every later call.
 
-        With no PUT sent yet there is nothing to delete: no DELETE is sent.
+        With no PUT that may have touched the file, no DELETE is sent.
         """
         if self._discarded:
             if self._delete_error is not None:
@@ -215,7 +220,7 @@ class StreamingUpload:
         A chunk PUT already in flight is awaited first, so it cannot
         re-create the file after the delete. Raises `ContentsError` if the
         delete failed (now or after a failed chunk PUT); at most one DELETE
-        is ever sent, and none when no PUT was sent.
+        is ever sent, and none when no PUT may have touched the file.
         """
         self._aborted = True
         self._pending.clear()

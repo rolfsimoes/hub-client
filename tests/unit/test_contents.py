@@ -177,3 +177,81 @@ async def test_aborting_an_upload_with_nothing_put_sends_no_delete():
     await upload.write(0, b"x" * 10)
     await upload.abort()
     assert api.ops == [], api.ops
+
+
+class _FailingApi:
+    """Contents API whose `fail_put`-th PUT (1-based) fails with `status`."""
+
+    def __init__(self, fail_put=1, status=403):
+        self.files = {"f.bin": b"existing"}
+        self.ops = []
+        self.puts = 0
+        self.fail_put = fail_put
+        self.status = status
+
+    async def put_chunk(self, path, piece, chunk):
+        self.ops.append(("put", path, chunk))
+        self.puts += 1
+        if self.puts == self.fail_put:
+            raise ContentsError(self.status, f"PUT returned HTTP {self.status}")
+        self.files[path] = bytes(piece)
+
+    async def delete(self, path):
+        self.ops.append(("delete", path))
+        self.files.pop(path, None)
+
+
+@pytest.mark.parametrize("status", [403, 413])
+async def test_refused_single_put_sends_no_delete(status):
+    api = _FailingApi(fail_put=1, status=status)
+    upload = StreamingUpload(api, "f.bin")
+    await upload.write(0, b"hello")
+    with pytest.raises(ContentsError) as info:
+        await upload.finish()
+    assert info.value.status == status
+    assert api.ops == [("put", "f.bin", None)], api.ops
+    assert api.files == {"f.bin": b"existing"}
+    assert upload.aborted
+
+
+async def test_refused_first_chunk_sends_no_delete():
+    api = _FailingApi(fail_put=1, status=413)
+    upload = StreamingUpload(api, "f.bin")
+    with pytest.raises(ContentsError):
+        await upload.write(0, b"x" * (CHUNK_SIZE + 1))
+    assert api.ops == [("put", "f.bin", 1)], api.ops
+    assert api.files == {"f.bin": b"existing"}
+    assert upload.aborted
+
+
+async def test_refused_second_chunk_after_a_success_sends_one_delete():
+    api = _FailingApi(fail_put=2, status=403)
+    upload = StreamingUpload(api, "f.bin")
+    await upload.write(0, b"x" * (CHUNK_SIZE + 1))
+    with pytest.raises(ContentsError):
+        await upload.write(CHUNK_SIZE + 1, b"y" * CHUNK_SIZE)
+    assert api.ops.count(("delete", "f.bin")) == 1, api.ops
+    assert upload.aborted
+
+
+@pytest.mark.parametrize("status", [500, 0])
+async def test_first_put_failing_with_5xx_or_network_error_sends_one_delete(status):
+    api = _FailingApi(fail_put=1, status=status)
+    upload = StreamingUpload(api, "f.bin")
+    await upload.write(0, b"hello")
+    with pytest.raises(ContentsError):
+        await upload.finish()
+    assert api.ops == [("put", "f.bin", None), ("delete", "f.bin")], api.ops
+
+
+async def test_after_a_refused_first_put_the_upload_stays_aborted_and_quiet():
+    api = _FailingApi(fail_put=1, status=403)
+    upload = StreamingUpload(api, "f.bin")
+    with pytest.raises(ContentsError):
+        await upload.write(0, b"x" * (CHUNK_SIZE + 1))
+    await upload.abort()
+    with pytest.raises(ContentsError):
+        await upload.write(CHUNK_SIZE + 1, b"z")
+    with pytest.raises(ContentsError):
+        await upload.finish()
+    assert api.ops == [("put", "f.bin", 1)], api.ops

@@ -4,6 +4,7 @@ import json
 import re
 from urllib.parse import urljoin, urlsplit
 
+from . import server
 from .http import HttpStatusError
 
 # Jupyter Server answers a missing or invalid token with one of these.
@@ -32,12 +33,17 @@ _USER_PATH = re.compile(r"^(.*)/user/([^/]+)/*$")
 
 def _hub_user_url(base_url):
     """Return the hub API URL of the user named in a `.../user/<name>` base URL."""
-    parts = urlsplit(base_url)
-    match = _USER_PATH.match(parts.path)
-    if not match:
-        raise TokenValidationError("base URL does not look like .../user/<name>")
-    prefix, name = match.groups()
-    return f"{parts.scheme}://{parts.netloc}{prefix}/hub/api/users/{name}"
+    try:
+        return server.user_url(base_url)
+    except ValueError as error:
+        raise TokenValidationError(str(error)) from error
+
+
+def _hub_server_url(base_url):
+    try:
+        return server.server_url(base_url)
+    except ValueError as error:
+        raise TokenValidationError(str(error)) from error
 
 
 async def _server_state(http, base_url, token):
@@ -155,7 +161,7 @@ async def start_server(http, base_url, token):
     """Ask the hub to start the user's server; return "starting" or "running"."""
     headers = {"Authorization": f"token {token}", "Accept": "application/json"}
     try:
-        url = _hub_user_url(base_url) + "/server"
+        url = _hub_server_url(base_url)
         response = await http.request("POST", url, {**headers, "Content-Length": "0"})
     except TokenValidationError:
         raise

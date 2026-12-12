@@ -120,7 +120,7 @@ async def test_http_rejects_negative_content_length():
 
 async def test_http_rejects_unsupported_transfer_encoding():
     with pytest.raises(RuntimeError, match="unsupported Transfer-Encoding"):
-        await read_response(response_reader(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked"))
+        await read_response(response_reader(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip"))
 
 
 async def test_http_truncates_buffered_data_to_content_length():

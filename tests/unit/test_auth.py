@@ -627,3 +627,48 @@ def test_auth_reexports_the_http_status_error():
     from hubclient import http
 
     assert auth.HttpStatusError is http.HttpStatusError
+
+
+async def test_start_server_gets_the_user_url_from_server_user_url(monkeypatch):
+    from hubclient import server  # imported here: the old tests run before the module exists
+
+    seen = []
+
+    def fake_user_url(base_url):
+        seen.append(base_url)
+        return "https://other.test/hub/api/users/zed"
+
+    monkeypatch.setattr(server, "user_url", fake_user_url)
+    http = Http([Response(202)])
+
+    await auth.start_server(http, HUB_BASE, "secret-token")
+
+    assert seen == [HUB_BASE]
+    assert http.calls[0][1] == "https://other.test/hub/api/users/zed/server"
+
+
+async def test_start_server_gets_the_server_url_from_server_server_url(monkeypatch):
+    from hubclient import server
+
+    seen = []
+
+    def fake_server_url(base_url):
+        seen.append(base_url)
+        return "https://other.test/hub/api/users/zed/server"
+
+    monkeypatch.setattr(server, "server_url", fake_server_url)
+    http = Http([Response(202)])
+
+    await auth.start_server(http, HUB_BASE, "secret-token")
+
+    assert seen == [HUB_BASE]
+    assert http.calls[0][1] == "https://other.test/hub/api/users/zed/server"
+
+
+async def test_start_server_does_not_retry(monkeypatch):
+    http = Http([Response(500), Response(202)])
+
+    with pytest.raises(auth.TokenValidationError, match="HTTP 500"):
+        await auth.start_server(http, HUB_BASE, "secret-token")
+
+    assert len(http.calls) == 1

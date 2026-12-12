@@ -1,5 +1,6 @@
 """Minimal async HTTP client over TLS, optionally through SOCKS5."""
 
+import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -21,8 +22,68 @@ class HttpResponse:
     body: bytes
 
 
+_CHUNK_SIZE = re.compile(r"[0-9a-fA-F]+")
+_LINE_LIMIT = 4096
+
+
+async def _read_line(reader):
+    """Read one line up to CRLF and return it without the CRLF."""
+    data = bytearray()
+    while not data.endswith(b"\r\n"):
+        data.extend(await read_exactly(reader, 1))
+        if len(data) > _LINE_LIMIT:
+            raise RuntimeError("chunk line is too long")
+    return bytes(data[:-2])
+
+
+class _ChunkedBody:
+    """Decoder of a chunked body. `read` returns what one chunk holds, or b"" at the end."""
+
+    def __init__(self, reader):
+        self._reader = reader
+        self._left = 0
+        self._crlf = False
+        self._done = False
+
+    async def read(self, size):
+        if size <= 0 or self._done:
+            return b""
+        if self._left == 0:
+            await self._next_chunk()
+            if self._done:
+                return b""
+        data = await self._reader.read(min(size, self._left))
+        if not data:
+            raise ConnectionError("connection closed")
+        self._left -= len(data)
+        if self._left == 0:
+            self._crlf = True
+        return data
+
+    async def _next_chunk(self):
+        if self._crlf:
+            if await read_exactly(self._reader, 2) != b"\r\n":
+                raise RuntimeError("invalid chunk: missing CRLF after the data")
+            self._crlf = False
+        line = (await _read_line(self._reader)).decode("iso-8859-1")
+        text = line.split(";", 1)[0].strip()
+        if not _CHUNK_SIZE.fullmatch(text):
+            raise RuntimeError("invalid chunk size")
+        self._left = int(text, 16)
+        if self._left == 0:
+            while await _read_line(self._reader):
+                pass
+            self._done = True
+
+
 async def read_response(reader):
     status, headers, pending, length = await _read_head(reader)
+    if length is None:
+        chunked = _ChunkedBody(reader)
+        body = bytearray()
+        while piece := await chunked.read(65536):
+            body.extend(piece)
+        return HttpResponse(status, headers, bytes(body))
     body = bytearray(pending)
     if len(body) < length:
         body.extend(await read_exactly(reader, length - len(body)))
@@ -89,8 +150,12 @@ class BodyStream:
         self._writer = writer
         self._pending = bytearray(pending)
         self._left = length
+        self._chunked = _ChunkedBody(reader) if length is None else None
 
     async def read(self, size):
+        """Return at most `size` bytes; a chunked body returns as soon as a chunk arrived."""
+        if self._chunked is not None:
+            return await self._chunked.read(size)
         if size <= 0 or self._left <= 0:
             return b""
         want = min(size, self._left)
@@ -133,7 +198,9 @@ async def _read_head(reader):
         else:
             headers[key] = value
     if "transfer-encoding" in headers:
-        raise RuntimeError("unsupported Transfer-Encoding")
+        if headers["transfer-encoding"].lower() != "chunked":
+            raise RuntimeError("unsupported Transfer-Encoding")
+        return status, headers, b"", None
     try:
         length = int(headers.get("content-length", "0"))
     except ValueError as error:

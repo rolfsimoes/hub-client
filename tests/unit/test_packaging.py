@@ -8,7 +8,7 @@ pytestmark = pytest.mark.unit
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPOSITORY = "https://github.com/rolfsimoes/hub-client"
-RELEASE_VERSION = "0.1.1"
+RELEASE_VERSION = "0.1.2"
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "release.yml"
 CHECK = WORKFLOWS / "check.yml"
@@ -58,6 +58,7 @@ def test_packages_are_found_by_name(pyproject):
 def test_pytest_configuration(pyproject):
     options = pyproject["tool"]["pytest"]["ini_options"]
     assert options["asyncio_mode"] == "auto"
+    assert options["asyncio_default_fixture_loop_scope"] == "function"
     assert options["testpaths"] == ["tests"]
     assert "--timeout=10" in options["addopts"]
     assert "--strict-markers" in options["addopts"]
@@ -292,7 +293,7 @@ def test_check_workflow_runs_both_suites_and_ruff():
     text = _check_code()
     assert re.search(r"pytest\b[^\n]*-m\s+unit\b", text)
     assert re.search(r"pytest\b[^\n]*-m\s+integration\b", text)
-    # The unit suite includes tests/unit/test_lint.py, which runs ruff check and format.
+    # The unit suite includes tests/prumo/test_r10_lint.py, which runs ruff check and format.
     assert "ruff check" in text
     assert "ruff format --check" in text
 
@@ -339,3 +340,8 @@ def test_check_workflow_passes_the_tag_to_the_unit_tests_through_env():
     assert re.search(r"^\s+RELEASE_TAG:\s*\$\{\{\s*inputs\.tag\s*\}\}\s*$", step, re.M)
     run = re.search(r"^        run:.*$", step, re.MULTILINE)
     assert run and "${{" not in run.group(0)
+
+
+def test_pytest_asyncio_knows_the_fixture_loop_scope_option(project):
+    # --strict-config rejects the option on pytest-asyncio before 0.24.
+    assert "pytest-asyncio>=0.24" in project["optional-dependencies"]["test"]
