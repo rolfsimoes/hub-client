@@ -1,6 +1,22 @@
 # hub-client
 
-A small client for the JupyterHub and Jupyter Server APIs, with the `hub` command.
+**Start, change and stop your JupyterHub server from the terminal.**
+
+[![PyPI](https://img.shields.io/pypi/v/hub-client)](https://pypi.org/project/hub-client/)
+[![Python](https://img.shields.io/pypi/pyversions/hub-client)](https://pypi.org/project/hub-client/)
+[![License](https://img.shields.io/pypi/l/hub-client)](https://github.com/rolfsimoes/hub-client/blob/main/LICENSE)
+
+JupyterHub gives you a computer in the cloud, behind a web page. To start it, you open the browser,
+log in, pick the options and wait. hub-client does the same with one command, which also works in a
+script or over SSH.
+
+```console
+$ hub server new small
+0:00 0% Server requested
+0:08 50% Spawning server...
+0:21 100% Server ready at /user/ana/
+server: ready
+```
 
 ## Install
 
@@ -8,92 +24,95 @@ A small client for the JupyterHub and Jupyter Server APIs, with the `hub` comman
 pip install hub-client
 ```
 
-Python 3.11 or newer is needed.
+It needs Python 3.11 or newer, and nothing else.
 
-## Status
+## First steps
 
-Early. The API client layer is in place. The `hub` command has its first group, `server`.
-Other groups come later.
+**1. Get a token.** Open `https://YOUR-HUB/hub/token` in the browser and request one. It is the
+password that hub-client uses.
 
-## Use
+**2. Add your hub.** Give it a name and your address on it. The command asks for the token.
 
-The command keeps a registry of hubs, called remotes. Each remote holds the URL of your server on
-that hub (`.../user/NAME/`) and your token. Add a remote once, then use the `server` commands:
-
-    hub remote new work https://hub.example.org/user/NAME/ --socks 127.0.0.1:1080 --image IMAGE
-    hub server ls
-
-The commands of the `remote` group:
-
-- `remote new NAME URL [--socks HOST:PORT] [--image IMAGE] [--insecure-tls]`: asks for the token
-  (hidden on a terminal, else one line of stdin), checks it with the hub and stores the remote.
-  The first remote becomes the default.
-- `remote set NAME [--url URL] [--socks HOST:PORT | --no-socks] [--image IMAGE]
-  [--insecure-tls | --secure-tls] [--token] [--default]`: changes the given values. `--token` asks
-  for a new token; it takes no value. `--default` makes this remote the default.
-- `remote ls`: one line per remote. `remote get NAME`: the detail. Neither prints the token.
-- `remote rm NAME`: removes the remote.
-
-The token is never given as an argument, so it does not reach the shell history.
-
-The registry is the file `remotes.json` in `HUB_CLI_CONFIG_DIR`, else in
-`$XDG_CONFIG_HOME/hub-client`, else in `~/.config/hub-client`. It holds the tokens in plain text,
-as `~/.netrc` and the MinIO client do. The command sets the folder to mode 700 and the file to
-mode 600. It refuses a file that other users can read or write, that another user owns, that is a
-symbolic link or that is not a regular file, and a folder that another user owns.
-
-A `server` command uses `--remote NAME`, given before the group (`hub --remote work server ls`),
-else the remote in `HUB_CLI_REMOTE`, else the default remote, else the only remote.
-
-When the hub refuses a stored token before the command has started or stopped the server, the
-command asks for a new one on a terminal, checks it, stores it and goes on. Without a terminal, or
-when the refusal comes after a start or a stop, the command ends with exit 3 and names
-`hub remote set NAME --token`.
-
-Environment variables. A variable that matches a value of the remote wins over it:
-
-- `HUB_CLI_URL`: the URL of a server, `.../user/NAME/`. When it is set, the registry is not read,
-  `--remote` is refused, and the token comes from `HUB_CLI_TOKEN` or is asked for.
-- `HUB_CLI_TOKEN`: the token.
-- `HUB_CLI_SOCKS_HOST` and `HUB_CLI_SOCKS_PORT`: a SOCKS5 proxy.
-- `HUB_CLI_INSECURE_TLS=1`: skips the certificate check, for local test servers only.
-- `HUB_CLI_IMAGE`: the image used when `server new` or `server set` gets none. The order is the
-  argument, this variable, then the image of the remote.
-- `HUB_CLI_REMOTE`: the remote to use.
-- `HUB_CLI_CONFIG_DIR`: the folder of the registry.
-- `HUB_CLI_REQUEST_TIMEOUT`: the deadline of each request to the hub, in seconds. The default is
-  60. A hub that does not answer is tried 4 times, then the command ends with exit 1.
-
-The commands of the `server` group:
-
-- `server ls`: prints one line with the state.
-- `server get`: prints the detail.
-- `server new PROFILE [IMAGE]`: starts the server and prints the hub's progress until it is
-  ready.
-- `server set PROFILE [IMAGE]`: when the server runs, stops it, then starts it with the new
-  profile.
-- `server rm`: stops the server and waits. It prints `server: stopped` also when it was
-  already stopped.
-
-Exit codes: 0 done; 1 failed; 2 wrong use or missing setting; 3 the hub refused the token.
-
-`--mask` goes before the group, as in `hub --mask server ls`. It replaces the user name, the
-hub host and path, e-mails, IP addresses, host names and long hex values with `***`, also in the
-URLs that `remote ls` and `remote get` print. Without it, the output names your user, host and
-pods: do not paste it in public places.
-
-## Rule
-
-The package uses the Python standard library only. It has no runtime dependencies.
-
-## Development
-
-```bash
-pip install -e ".[test]"
-python3 -m pytest -q
+```console
+$ hub remote new work https://hub.example.org/user/ana/
+Hub token:
+remote work: stored
 ```
 
-Unit tests only: `python3 -m pytest -m unit -q`. They include `ruff check` and
-`ruff format --check`.
+**3. See your server.**
 
-The same checks run in `.github/workflows/check.yml` before every release.
+```console
+$ hub server ls
+server running small jupyter/scipy-notebook up 2h05m idle 3m
+```
+
+That is all. The hub is saved, and you do not need the token again until it expires.
+
+## Everyday use
+
+A server starts with a *profile* (the size of the machine) and an *image* (the software on it). Your
+hub defines both names. To find them, start the server once in the browser and run `hub server ls`:
+above, they are `small` and `jupyter/scipy-notebook`.
+
+```bash
+hub remote set work --image jupyter/scipy-notebook   # save the image, to not type it again
+
+hub server new small     # start
+hub server set large     # change to a larger machine: stops the server and starts it again
+hub server rm            # stop
+```
+
+Do you use more than one hub? Add each one with its name, and choose:
+
+```bash
+hub remote ls
+hub --remote lab server ls
+```
+
+## Going further
+
+**Behind a firewall.** Reach the hub through a SOCKS5 proxy, such as the one `ssh -D 1080` opens:
+
+```bash
+hub remote set work --socks 127.0.0.1:1080
+```
+
+**Sharing the output.** Hide your user name and the address of the hub:
+
+```console
+$ hub --mask remote ls
+remote work https://***/user/***/ (default)
+```
+
+**On a slow line.** Give more time and more tries to each request. `hub settings new` makes a file with every time and limit, and [Settings](https://github.com/rolfsimoes/hub-client/blob/main/docs/settings.md) explains them.
+
+**From Python.** The same client works in your code:
+
+```python
+import asyncio
+from getpass import getpass
+
+from hubclient import server
+from hubclient.http import HttpClient
+
+URL = "https://hub.example.org/user/ana/"
+
+
+async def main():
+    model = await server.server_model(HttpClient(), URL, getpass("Hub token: "))
+    print("running" if model and model["ready"] else "not running")
+
+
+asyncio.run(main())
+```
+
+## Learn more
+
+- [Command reference](https://github.com/rolfsimoes/hub-client/blob/main/docs/commands.md): every
+  command, environment variable and exit code, and where the token is kept.
+- [Development](https://github.com/rolfsimoes/hub-client/blob/main/docs/development.md): how to run
+  the tests.
+- [Issues](https://github.com/rolfsimoes/hub-client/issues): questions and problems.
+
+hub-client is young, and commands may still change. It is free software, under the
+[MIT License](https://github.com/rolfsimoes/hub-client/blob/main/LICENSE).

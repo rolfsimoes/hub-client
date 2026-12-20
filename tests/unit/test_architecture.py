@@ -15,6 +15,9 @@ Contract required of the package (besides the layering in the table):
 - `mask`: pure text, imports nothing internal.
 - `registry`: the local file of remotes; pure modules only, imports nothing internal, and is
   imported only by `cli`.
+- `settings`: the options in a TOML file; owns `tomllib`, imports nothing internal, and is imported
+  by `transport`, `http`, `server`, `auth` and `cli`. The rule of the folder of the files of the
+  person and the defaults file are only in it.
 """
 
 import ast
@@ -115,9 +118,9 @@ def test_status_carrying_exception_is_defined_only_in_http():
     assert _status_error_classes() == {"http": ["HttpStatusError"]}
 
 
-def test_auth_imports_http_and_server_only():
+def test_auth_imports_http_server_and_settings_only():
     table = tomllib.loads(TABLE_FILE.read_text(encoding="utf-8"))
-    assert table["imports"]["auth"] == ["http", "server"]
+    assert table["imports"]["auth"] == ["http", "server", "settings"]
 
 
 def test_init_imports_nothing_internal():
@@ -152,3 +155,50 @@ def test_the_table_lists_registry_for_cli_only():
     assert "registry" in table["imports"]["cli"]
     others = [name for name, found in table["imports"].items() if "registry" in found]
     assert others == ["cli"]
+
+
+def test_settings_owns_tomllib():
+    table = tomllib.loads(TABLE_FILE.read_text(encoding="utf-8"))
+    assert table["owners"]["tomllib"] == "settings"
+    importers = [
+        name for name in _modules() if "tomllib" in {top for top, _ in _imported_tops(name)}
+    ]
+    assert importers == ["settings"]
+
+
+def test_settings_imports_nothing_internal():
+    table = tomllib.loads(TABLE_FILE.read_text(encoding="utf-8"))
+    assert table["imports"]["settings"] == []
+    assert _internal_imports("settings") == set()
+
+
+def test_settings_is_imported_by_every_module_that_needs_an_option_or_its_error():
+    wanted = ["auth", "cli", "contents", "http", "server", "transport"]
+    assert [name for name in _modules() if "settings" in _internal_imports(name)] == wanted
+    table = tomllib.loads(TABLE_FILE.read_text(encoding="utf-8"))
+    assert [name for name, found in table["imports"].items() if "settings" in found] == wanted
+
+
+def test_registry_and_mask_do_not_import_settings():
+    for name in ("registry", "mask"):
+        assert "settings" not in _internal_imports(name)
+
+
+def _strings(name):
+    return {
+        node.value
+        for node in ast.walk(_tree(name))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+
+
+def test_the_rule_of_the_folder_and_the_defaults_file_are_only_in_settings():
+    own = {"XDG_CONFIG_HOME", "HUB_CLI_CONFIG_DIR", "config.toml", "defaults.toml", ".config"}
+    others = [
+        f"{name}: {text}"
+        for name in _modules()
+        if name != "settings"
+        for text in sorted(_strings(name) & own)
+    ]
+    assert others == [], f"{others}: call the instance of settings"
+    assert "XDG_CONFIG_HOME" in _strings("settings")

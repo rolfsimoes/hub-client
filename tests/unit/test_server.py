@@ -483,13 +483,17 @@ class Silent:
         await asyncio.sleep(30)
 
 
-def test_every_call_has_a_default_timeout_of_60_seconds():
+def test_every_call_takes_none_for_its_timeout_and_pause_and_the_options_say_60_and_2():
+    from hubclient.settings import settings
+
     for function in (server.server_model, server.start, server.stop, server.wait_stopped):
-        assert inspect.signature(function).parameters["timeout"].default == 60.0
+        assert inspect.signature(function).parameters["timeout"].default is None
     parameters = inspect.signature(server.progress).parameters
-    assert parameters["timeout"].default == 60.0
-    assert parameters["pause"].default == 2.0
-    assert inspect.signature(server.wait_stopped).parameters["pause"].default == 2.0
+    assert parameters["timeout"].default is None
+    assert parameters["pause"].default is None
+    assert inspect.signature(server.wait_stopped).parameters["pause"].default is None
+    assert settings.get("requests.answer_timeout") == 60.0
+    assert settings.get("requests.pause") == 2.0
 
 
 CALLS = {
@@ -551,3 +555,159 @@ async def test_the_pause_of_progress_is_used():
     assert got == [READY]
     assert len(http.calls) == 3
     assert time.monotonic() - began >= 0.19
+
+
+# --- token_valid: the token check that needs no server ---
+
+WHOAMI_URL = "https://host.test/hub/api/user"
+
+
+async def test_token_valid_is_true_for_a_name():
+    http = Http([Response(200, {"name": "alice", "kind": "user"})])
+
+    assert await server.token_valid(http, BASE, TOKEN) is True
+    method, url, headers, _ = http.calls[0]
+    assert (method, url) == ("GET", WHOAMI_URL)
+    assert headers["Authorization"] == f"token {TOKEN}"
+    assert len(http.calls) == 1
+
+
+def test_token_valid_url_keeps_the_hub_prefix():
+    http = Http([Response(200, {"name": "alice"})])
+
+    asyncio.run(server.token_valid(http, "https://host.test/pre/user/alice", TOKEN))
+
+    assert http.calls[0][1] == "https://host.test/pre/hub/api/user"
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("message", ["Forbidden", None])
+async def test_token_valid_is_false_for_the_error_body_of_the_hub(status, message):
+    # JupyterHub 6.3.0 gives a null message; older versions give a text.
+    http = Http([Response(status, {"status": status, "message": message})])
+
+    assert await server.token_valid(http, BASE, TOKEN) is False
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        Response(200, {}),
+        Response(200, {"name": 7}),
+        Response(200, {"name": ""}),
+        Response(200, [{"name": "alice"}]),
+        Response(200, b"{"),
+        Response(200, b"<html>login</html>"),
+    ],
+)
+async def test_token_valid_a_200_without_a_name_proves_nothing(answer):
+    http = Http([answer])
+
+    with pytest.raises(server.HubError) as caught:
+        await server.token_valid(http, BASE, TOKEN)
+
+    assert caught.value.status == 200
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize(
+    "body",
+    [
+        lambda s: b"<html>denied</html>",
+        lambda s: b"",
+        lambda s: b"{",
+        lambda s: {},
+        lambda s: {"detail": "x"},
+        lambda s: {"message": "Forbidden"},  # a gateway: no status
+        lambda s: {"message": None},
+        lambda s: {"status": 500, "message": "Forbidden"},  # another status
+        lambda s: {"status": 404, "message": None},
+        lambda s: {"status": str(s), "message": "Forbidden"},
+        lambda s: {"status": s},  # no message key
+        lambda s: {"status": s, "message": 7},  # neither a text nor null
+        lambda s: {"status": s, "message": ["x"]},
+        lambda s: [],
+        lambda s: [{"status": s, "message": None}],
+    ],
+)
+async def test_token_valid_a_refusal_that_is_not_the_error_body_of_the_hub_proves_nothing(
+    status, body
+):
+    http = Http([Response(status, body(status))])
+
+    with pytest.raises(server.HubError) as caught:
+        await server.token_valid(http, BASE, TOKEN)
+
+    assert caught.value.status == status
+    assert len(http.calls) == 1  # an answer is never tried again
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_token_valid_the_status_of_the_body_must_be_the_status_of_the_answer(status):
+    other = 403 if status == 401 else 401
+
+    with pytest.raises(server.HubError):
+        await server.token_valid(
+            Http([Response(status, {"status": other, "message": None})]), BASE, TOKEN
+        )
+    assert (
+        await server.token_valid(
+            Http([Response(status, {"status": status, "message": None})]), BASE, TOKEN
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize("status", [302, 404, 405, 500, 502, 503])
+async def test_token_valid_any_other_answer_is_a_hub_error(status):
+    http = Http([Response(status, {"message": "other"})])
+
+    with pytest.raises(server.HubError) as caught:
+        await server.token_valid(http, BASE, TOKEN)
+
+    assert caught.value.status == status
+
+
+async def test_token_valid_retries_no_answer_like_the_other_calls():
+    http = Http([OSError("x"), TimeoutError(), Response(200, {"name": "alice"})])
+
+    assert await server.token_valid(http, BASE, TOKEN, pause=0) is True
+    assert len(http.calls) == 3
+
+
+async def test_token_valid_raises_the_fourth_failure():
+    http = Http([ConnectionError("one")] * 3 + [ConnectionError("four")] + [Response(200, {})])
+
+    with pytest.raises(OSError, match="four"):
+        await server.token_valid(http, BASE, TOKEN, pause=0)
+
+    assert len(http.calls) == 4
+
+
+async def test_token_valid_a_silent_hub_ends_in_a_timeout_after_four_tries():
+    http = Silent()
+    began = time.monotonic()
+
+    with pytest.raises(TimeoutError):
+        await server.token_valid(http, BASE, TOKEN, timeout=0.05, pause=0)
+
+    assert len(http.calls) == 4
+    assert time.monotonic() - began < 5
+
+
+def test_token_valid_takes_none_for_its_pause_timeout_and_tries():
+    from hubclient.settings import settings
+
+    parameters = inspect.signature(server.token_valid).parameters
+
+    assert parameters["pause"].default is None
+    assert parameters["timeout"].default is None
+    assert parameters["tries"].default is None
+    assert settings.get("requests.tries") == 4
+
+
+def test_token_valid_needs_a_user_url():
+    with pytest.raises(ValueError):
+        asyncio.run(server.token_valid(Http([]), "https://host.test", TOKEN))

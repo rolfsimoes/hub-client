@@ -1,8 +1,9 @@
 package = "hubclient"
 pure = [
     "__future__", "asyncio", "base64", "collections", "contextlib", "dataclasses", "datetime",
-    "enum", "functools", "json", "logging", "os", "re", "stat", "struct", "sys", "time", "types",
-    "typing", "urllib.parse",
+    "difflib", "enum", "errno", "functools", "importlib", "json", "logging", "math", "os",
+    "pathlib", "re", "stat", "struct", "sys", "threading", "time", "types", "typing",
+    "urllib.parse",
 ]
 
 [owners]
@@ -10,18 +11,20 @@ argparse = "cli"
 getpass = "cli"
 ssl = "transport"
 socket = "transport"
+tomllib = "settings"
 
 # Exact internal imports of each module. "__init__" is the package itself.
 [imports]
 "__init__" = []
-auth = ["http", "server"]
-cli = ["http", "mask", "registry", "server", "transport"]
-contents = ["auth", "http", "transport"]
-http = ["transport"]
+auth = ["http", "server", "settings"]
+cli = ["http", "mask", "registry", "server", "settings", "transport"]
+contents = ["auth", "http", "settings", "transport"]
+http = ["settings", "transport"]
 mask = []
 registry = []
-server = ["http"]
-transport = []
+server = ["http", "settings"]
+settings = []
+transport = ["settings"]
 
 [restricted]
 # No module starts or replaces a process.

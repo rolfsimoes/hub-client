@@ -1,0 +1,73 @@
+# Settings of hub-client.
+#
+# Each option is here with the value that is used when you do not set it.
+# In the file that `hub settings new` makes, each option is a comment: take away the "# " at the
+# start of its line, and write the new value. The options that you do not set keep their defaults.
+#
+# To see the values in use, and where each one comes from: hub settings ls
+# A token or a password never goes in this file.
+
+[requests]
+
+# Seconds to wait for the connection to the hub, the server or the proxy.
+# A number above 0.
+connect_timeout = 15.0
+
+# Seconds to wait for an answer. For a request to the hub, it is the time of the whole request,
+# with the connection. For a transfer of a file, it is the time without any data: a transfer that
+# still moves is not cut.
+# A number above 0.
+answer_timeout = 60.0
+
+# Seconds to wait for a connection to close after its answer.
+# A number above 0.
+close_timeout = 1.0
+
+# The speed of the slowest line, in bytes per second. The answer to a request that sends data gets
+# more time: the size of the data divided by this number. A slower line needs a lower number.
+# A whole number above 0.
+slowest_upload = 16384
+
+# How many times to ask a hub that does not answer, with the first time.
+# A whole number above 0.
+tries = 4
+
+# Seconds to wait between two of these tries.
+# A number, 0 or more.
+pause = 2.0
+
+[connection]
+
+# Seconds without data before the system checks that an open connection still works.
+# A whole number above 0. Linux takes 32767 at most.
+keepalive_idle = 60
+
+# Seconds between two of these checks.
+# A whole number above 0. Linux takes 32767 at most.
+keepalive_interval = 15
+
+# How many checks without an answer end the connection.
+# A whole number above 0. Linux takes 127 at most.
+keepalive_count = 4
+
+[server]
+
+# Seconds to wait before a start is sent again, when the hub answers it with an error 500.
+# A number above 0.
+start_interval = 15.0
+
+# Seconds in all to send a start again after an error 500.
+# A number above 0.
+start_limit = 150.0
+
+# Seconds between two looks at a server that is stopping.
+# A number above 0.
+poll = 2.0
+
+# Seconds to wait for a server to stop.
+# A number above 0.
+stop_limit = 300.0
+
+# Seconds to wait for a server to be ready after its start.
+# A number above 0.
+progress_limit = 600.0

@@ -1,11 +1,13 @@
 """Jupyter Server token authentication and XSRF cookie handling."""
 
+import asyncio
 import json
 import re
 from urllib.parse import urljoin, urlsplit
 
 from . import server
 from .http import HttpStatusError
+from .settings import settings
 
 # Jupyter Server answers a missing or invalid token with one of these.
 REJECTED_STATUSES = (401, 403)
@@ -29,6 +31,37 @@ class ServerStarting(RuntimeError):
 
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _USER_PATH = re.compile(r"^(.*)/user/([^/]+)/*$")
+_MESSAGE_LIMIT = 300
+
+
+def _hide(text, token):
+    """Return the text with the token replaced by `***`."""
+    return str(text).replace(token, "***") if token else str(text)
+
+
+async def _request(http, method, url, token, failure, extra=None):
+    """Send a request with the token and return the response.
+
+    With no response, raise a `TokenValidationError`: `failure`, then the cause. It is raised
+    outside the handler, so the error of the connection, which can hold the token, is not in its
+    chain.
+    """
+    headers = {"Authorization": f"token {token}", "Accept": "application/json", **(extra or {})}
+    limit = settings.get("requests.answer_timeout")
+    try:
+        async with asyncio.timeout(limit) as clock:
+            return await http.request(method, url, headers)
+    except Exception as error:
+        cause = f"no answer in {limit:g} seconds" if clock.expired() else str(error) or "no answer"
+    raise TokenValidationError(f"{failure}: {_hide(cause, token)}")
+
+
+async def _token_valid(http, base_url, token):
+    """Ask the hub once about the token: True (valid), False (refused) or None (no proof)."""
+    try:
+        return await server.token_valid(http, base_url, token, tries=1)
+    except Exception:
+        return None
 
 
 def _hub_user_url(base_url):
@@ -47,10 +80,14 @@ def _hub_server_url(base_url):
 
 
 async def _server_state(http, base_url, token):
-    """Ask the hub API whether the default server is starting or stopped."""
-    headers = {"Authorization": f"token {token}", "Accept": "application/json"}
+    """Ask the hub API about the default server: "starting", "stopped" or, when the hub refuses
+    the token, "refused"."""
     try:
-        response = await http.request("GET", _hub_user_url(base_url), headers)
+        url = _hub_user_url(base_url)
+        response = await _request(http, "GET", url, token, "the hub did not answer")
+        if response.status in REJECTED_STATUSES:
+            refused = await _token_valid(http, base_url, token) is False
+            return "refused" if refused else "stopped"
         if response.status != 200:
             return "stopped"
         data = json.loads(response.body)
@@ -74,9 +111,12 @@ def _hub_prefix(base_url):
 
 async def _read_redirect(http, base_url, token, response):
     location = response.headers.get("location", "")
-    parts = urlsplit(location)
+    try:
+        parts = urlsplit(location)
+        trusted = (not parts.scheme and not parts.netloc) or _same_host(base_url, location)
+    except ValueError:  # the location is not a URL
+        parts, trusted = urlsplit(""), False
     path = parts.path
-    trusted = (not parts.scheme and not parts.netloc) or _same_host(base_url, location)
     prefix = _hub_prefix(base_url)
     plain = path.rstrip("/")
     if trusted and plain in (prefix + "/hub/login", prefix + "/login"):
@@ -87,10 +127,14 @@ async def _read_redirect(http, base_url, token, response):
             (prefix + "/hub/spawn/", prefix + "/hub/spawn-pending/", prefix + "/hub/user/")
         )
     ):
-        if await _server_state(http, base_url, token) == "starting":
+        state = await _server_state(http, base_url, token)
+        if state == "refused":
+            raise TokenRejected("the hub refused the token")
+        if state == "starting":
             raise ServerStarting("the user's server on the hub is starting")
         raise ServerStopped("the user's server on the hub is not running")
-    raise TokenValidationError(f"GET /api/me returned a redirect to {path or '(none)'}")
+    target = _hide(path, token) or "(none)"
+    raise TokenValidationError(f"GET /api/me returned a redirect to {target}")
 
 
 def _json_object(response):
@@ -110,18 +154,27 @@ def _json_object(response):
 async def verify_token(http, base_url, token):
     """Verify a token through Jupyter Server's authentication-only API.
 
-    Success proves validity, ``TokenRejected`` proves invalidity, and every
-    other outcome is deliberately inconclusive so callers retain the token.
+    When the server's answer proves nothing, the hub judges the token. Success
+    proves validity, ``TokenRejected`` proves invalidity, and every other
+    outcome does not refuse the token, so callers retain it.
     """
-    url = base_url.rstrip("/") + "/api/me"
-    headers = {
-        "Authorization": f"token {token}",
-        "Accept": "application/json",
-    }
     try:
-        response = await http.request("GET", url, headers)
-    except Exception as error:
-        raise TokenValidationError(f"GET /api/me failed: {error}") from error
+        await _ask_server(http, base_url, token)
+    except TokenValidationError as error:
+        valid = await _token_valid(http, base_url, token)
+        if valid is None:
+            raise
+        if not valid:
+            raise TokenRejected("the hub refused the token") from error
+        raise TokenValidationError(
+            f"the token is valid, but the server did not answer: {error}"
+        ) from error
+
+
+async def _ask_server(http, base_url, token):
+    """Verify the token with `GET /api/me` of the user's server."""
+    url = base_url.rstrip("/") + "/api/me"
+    response = await _request(http, "GET", url, token, "GET /api/me failed")
 
     if response.status in _REDIRECT_STATUSES:
         await _read_redirect(http, base_url, token, response)
@@ -159,21 +212,24 @@ async def verify_token(http, base_url, token):
 
 async def start_server(http, base_url, token):
     """Ask the hub to start the user's server; return "starting" or "running"."""
-    headers = {"Authorization": f"token {token}", "Accept": "application/json"}
-    try:
-        url = _hub_server_url(base_url)
-        response = await http.request("POST", url, {**headers, "Content-Length": "0"})
-    except TokenValidationError:
-        raise
-    except Exception as error:
-        raise TokenValidationError(f"could not start the server: {error}") from error
+    failure = "could not start the server"
+    url = _hub_server_url(base_url)
+    response = await _request(http, "POST", url, token, failure, {"Content-Length": "0"})
     if response.status in (201, 202):
         return "starting"
-    if response.status in REJECTED_STATUSES:
-        raise TokenRejected(f"the hub returned HTTP {response.status}")
     if response.status == 400 and b"already running" in response.body.lower():
         return "running"
-    raise TokenValidationError(f"could not start the server: HTTP {response.status}")
+    if response.status in REJECTED_STATUSES:
+        valid = await _token_valid(http, base_url, token)
+        if valid is False:
+            raise TokenRejected(f"the hub returned HTTP {response.status}")
+        if valid:
+            failure = "the token is valid, but the hub refused the start"
+    cause = f"HTTP {response.status}"
+    message = _hide(server.hub_message(response.body), token)[:_MESSAGE_LIMIT]
+    if message:
+        cause += f": {message}"
+    raise TokenValidationError(f"{failure}: {cause}")
 
 
 def _default_port(scheme):

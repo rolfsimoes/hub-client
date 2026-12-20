@@ -24,7 +24,7 @@ import sys
 
 import pytest
 
-from tests.support.fake_hub import TOKEN, FakeHub
+from tests.support.fake_hub import LIMITED_TOKEN, TOKEN, FakeHub
 
 pytestmark = pytest.mark.unit
 
@@ -480,6 +480,7 @@ def test_new_without_the_options_stores_the_defaults(hub, config_dir, fake_hub, 
 @pytest.mark.parametrize("status", [401, 403])
 def test_a_refused_token_is_exit_3_and_nothing_is_stored(hub, config_dir, fake_hub, status):
     fake_hub.script("model", status)
+    fake_hub.script("user", status)  # the token check says the token is not valid
 
     code, out, err = hub(
         "remote", "new", "alpha", fake_hub.server_url, "--insecure-tls", stdin=TOKEN + "\n"
@@ -1207,6 +1208,7 @@ def refused_after_send(hub, config_dir, fake_hub, args, tokens=None):
 @pytest.mark.parametrize("tokens", [None, [OTHER_TOKEN]])
 def test_new_with_the_progress_refused_does_not_rerun(hub, config_dir, fake_hub, tokens):
     fake_hub.progress(status=401)
+    fake_hub.script("user", 403)
 
     refused_after_send(hub, config_dir, fake_hub, ("server", "new", "gpu"), tokens)
 
@@ -1219,6 +1221,7 @@ def test_rm_with_the_poll_refused_does_not_rerun(hub, config_dir, fake_hub, toke
     fake_hub.script("stop", 202)
     fake_hub.stop_pending_reads(5)
     fake_hub.script("model", None, 401)
+    fake_hub.script("user", 403)
 
     refused_after_send(hub, config_dir, fake_hub, ("server", "rm"), tokens)
 
@@ -1230,11 +1233,123 @@ def test_set_with_the_progress_refused_does_not_rerun(hub, config_dir, fake_hub,
     fake_hub.set_server()
     fake_hub.script("stop", 202)
     fake_hub.progress(status=401)
+    fake_hub.script("user", 403)
 
     refused_after_send(hub, config_dir, fake_hub, ("server", "set", "gpu"), tokens)
 
     assert len(fake_hub.seen("DELETE")) == 1
     assert len(fake_hub.seen("POST")) == 1
+
+
+# --- a valid token without permission ---
+
+
+VALID_BUT_REFUSED = "hub: the token is valid, but the hub refused the request: http "
+
+
+def stored_with(config_dir, fake_hub, token):
+    write_registry(
+        config_dir, {"alpha": remote_dict(fake_hub.server_url, token=token, image="lab:1")}, "alpha"
+    )
+    return (config_dir / "remotes.json").read_bytes()
+
+
+def test_a_stored_token_refused_by_the_request_is_exit_1_and_nothing_is_asked(
+    hub, config_dir, fake_hub
+):
+    before = stored_with(config_dir, fake_hub, LIMITED_TOKEN)
+
+    status, out, err = hub("server", "ls", tokens=[TOKEN])
+
+    assert status == 1
+    assert out == ""
+    assert len(lines(err)) == 1
+    assert err.startswith(VALID_BUT_REFUSED)
+    assert hub.asked == []
+    assert (config_dir / "remotes.json").read_bytes() == before
+    assert LIMITED_TOKEN not in out + err
+
+
+def test_a_stored_token_refused_by_the_request_after_a_start_is_exit_1(hub, config_dir, fake_hub):
+    before = stored_with(config_dir, fake_hub, TOKEN)
+    fake_hub.progress(status=401)
+
+    status, out, err = hub("server", "new", "gpu", tokens=[OTHER_TOKEN])
+
+    assert status == 1
+    assert len(lines(err)) == 1
+    assert err.startswith(VALID_BUT_REFUSED)
+    assert "remote set" not in err
+    assert hub.asked == []
+    assert (config_dir / "remotes.json").read_bytes() == before
+
+
+def test_new_with_a_token_refused_by_the_request_is_exit_1_and_nothing_is_stored(
+    hub, config_dir, fake_hub
+):
+    code, out, err = hub(
+        "remote", "new", "alpha", fake_hub.server_url, "--insecure-tls", stdin=LIMITED_TOKEN + "\n"
+    )
+
+    assert code == 1
+    assert out == ""
+    assert len(lines(err)) == 1
+    assert err.startswith(VALID_BUT_REFUSED)
+    assert LIMITED_TOKEN not in err
+    assert not (config_dir / "remotes.json").exists()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_new_with_a_scripted_refusal_and_a_valid_token_is_exit_1(hub, config_dir, fake_hub, status):
+    fake_hub.script("model", status)
+
+    code, out, err = hub(
+        "remote", "new", "alpha", fake_hub.server_url, "--insecure-tls", stdin=TOKEN + "\n"
+    )
+
+    assert code == 1
+    assert len(lines(err)) == 1
+    assert err.startswith(VALID_BUT_REFUSED)
+    assert str(status) in err
+    assert not (config_dir / "remotes.json").exists()
+
+
+def test_new_with_a_refusal_and_no_answer_to_the_check_is_exit_3(hub, config_dir, fake_hub):
+    fake_hub.script("model", 403)
+    fake_hub.script("user", 502)
+
+    code, _, err = hub(
+        "remote", "new", "alpha", fake_hub.server_url, "--insecure-tls", stdin=TOKEN + "\n"
+    )
+
+    assert code == 3
+    assert not (config_dir / "remotes.json").exists()
+
+
+def test_set_token_refused_by_the_request_is_exit_1_and_keeps_the_old_one(
+    hub, config_dir, fake_hub
+):
+    before = stored_with(config_dir, fake_hub, STALE)
+
+    status, out, err = hub("remote", "set", "alpha", "--token", stdin=LIMITED_TOKEN + "\n")
+
+    assert status == 1
+    assert out == ""
+    assert len(lines(err)) == 1
+    assert err.startswith(VALID_BUT_REFUSED)
+    assert LIMITED_TOKEN not in err
+    assert (config_dir / "remotes.json").read_bytes() == before
+
+
+def test_set_url_with_a_stored_token_refused_by_the_request_is_exit_1(hub, config_dir, fake_hub):
+    before = stored_with(config_dir, fake_hub, LIMITED_TOKEN)
+    moved = fake_hub.server_url.rstrip("/")
+
+    status, out, err = hub("remote", "set", "alpha", "--url", moved)
+
+    assert status == 1
+    assert err.startswith(VALID_BUT_REFUSED)
+    assert (config_dir / "remotes.json").read_bytes() == before
 
 
 # --- a refused token from the registry ---
@@ -1460,3 +1575,14 @@ def test_new_then_ls_then_server_ls_as_a_process(config_dir, fake_hub):
     assert file_mode(config_dir / "remotes.json") == 0o600
     assert file_mode(config_dir) == 0o700
     assert read_registry(config_dir)["remotes"]["alpha"]["token"] == TOKEN
+
+
+def test_a_folder_in_the_place_of_the_registry_file_is_one_line_and_exit_2(hub, config_dir):
+    (config_dir / "remotes.json").mkdir(parents=True)
+
+    status, out, err = hub("remote", "ls")
+
+    assert status == 2
+    assert out == ""
+    assert len(lines(err)) == 1
+    assert lines(err)[0].endswith("remotes.json is not a regular file")

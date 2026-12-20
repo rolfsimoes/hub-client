@@ -9,6 +9,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -447,6 +448,8 @@ class FakeJupyterService:
         app.router.add_get(contents + "/{tail:.*}", self._get_contents)
         app.router.add_put(contents, self._put_contents)
         app.router.add_put(contents + "/{tail:.*}", self._put_contents)
+        app.router.add_patch(contents, self._patch_contents)
+        app.router.add_patch(contents + "/{tail:.*}", self._patch_contents)
         app.router.add_delete(contents, self._delete_contents)
         app.router.add_delete(contents + "/{tail:.*}", self._delete_contents)
         app.router.add_get(self._base_path + "/files/{tail:.*}", self._get_file)
@@ -630,6 +633,9 @@ class FakeJupyterService:
         if not self._authorized(request, xsrf=True):
             return web.Response(status=403, text="forbidden")
         path = self._contents_tail(request, "/api/contents")
+        failure = self._scripted_failure("PUT", path)
+        if failure is not None:
+            return failure
         if path == "":
             return web.Response(status=400, text="refusing the root")
         try:
@@ -687,6 +693,52 @@ class FakeJupyterService:
                 return web.Response(status=400, text="bad type")
         return web.json_response(stored, status=201)
 
+    def _scripted_failure(self, method, path):
+        """Scenario "fail_contents": a list of `(method, pattern, status)`. A PUT, PATCH or
+        DELETE whose API path (the one the client sent, for a PATCH the source) matches the
+        regular expression `pattern` in full answers `status`, and does nothing. Patterns are
+        needed since the client picks random names. The first matching row is used."""
+        for row_method, pattern, status in self._scenario.get("fail_contents", ()):
+            if row_method == method and re.fullmatch(pattern, path):
+                return web.Response(status=status, text=f"configured {status}")
+        return None
+
+    async def _patch_contents(self, request):
+        """Rename a file: body `{"path": NEW}`. 200; 404 if the file or the parent of the new
+        name is missing; 409 if the new name exists; 400 if a name starts with a dot. With the
+        source missing, 500 if the new name exists, else 404."""
+        body = await request.read()
+        self._record_http(request, body)
+        if not self._authorized(request, xsrf=True):
+            return web.Response(status=403, text="forbidden")
+        path = self._contents_tail(request, "/api/contents")
+        failure = self._scripted_failure("PATCH", path)
+        if failure is not None:
+            return failure
+        try:
+            new_path = json.loads(body)["path"].strip("/")
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            return web.Response(status=400, text="bad json")
+        if path == "" or new_path == "":
+            return web.Response(status=400, text="refusing the root")
+        if any(name.rsplit("/", 1)[-1].startswith(".") for name in (path, new_path)):
+            return web.Response(status=400, text="hidden names are refused")
+        with self._state_lock:
+            if path not in self._files:
+                # A real Jupyter Server answers 500 when the source is missing and the
+                # new name exists (a rename that was done already); 404 when both are missing.
+                taken = new_path in self._files or new_path in self._directories
+                return web.json_response(
+                    {"message": "not found", "reason": None}, status=500 if taken else 404
+                )
+            if new_path in self._files or new_path in self._directories:
+                return web.Response(status=409, text="the new name exists")
+            if self._parent(new_path) not in self._directories:
+                return web.json_response({"message": "not found", "reason": None}, status=404)
+            self._files[new_path] = self._files.pop(path)
+            stored = self._model(new_path, False)
+        return web.json_response(stored)
+
     async def _delete_contents(self, request):
         self._record_http(request, b"")
         if not self._authorized(request, xsrf=True):
@@ -697,6 +749,9 @@ class FakeJupyterService:
         while scenario.get("hang_contents_delete") and scenario is self._scenario:
             await asyncio.sleep(0.05)
         path = self._contents_tail(request, "/api/contents")
+        failure = self._scripted_failure("DELETE", path)
+        if failure is not None:
+            return failure
         with self._state_lock:
             if path in self._files:
                 del self._files[path]

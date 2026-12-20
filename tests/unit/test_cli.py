@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from hubclient import cli
-from tests.support.fake_hub import ALREADY_RUNNING, NOT_RUNNING, TOKEN, FakeHub
+from tests.support.fake_hub import ALREADY_RUNNING, LIMITED_TOKEN, NOT_RUNNING, TOKEN, FakeHub
 
 pytestmark = pytest.mark.unit
 
@@ -688,12 +688,199 @@ def test_set_when_the_stop_times_out_sends_no_post(hub, env, fake_hub):
 def test_a_refused_token_is_exit_3(hub, fake_hub, command, endpoint, status):
     fake_hub.set_server()
     fake_hub.script(endpoint, status)
+    fake_hub.script("user", status)  # the token check says the token is not valid
 
     code, out, err = hub("server", *command)
 
     assert code == 3
     assert out == ""
     assert lines(err) == ["hub: the hub refused the token"]
+
+
+COMMANDS = [
+    (["ls"], "model"),
+    (["get"], "model"),
+    (["new", "gpu", "lab:1"], "start"),
+    (["rm"], "stop"),
+]
+
+
+@pytest.mark.parametrize(("command", "endpoint"), COMMANDS)
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_valid_token_refused_by_the_request_is_exit_1_with_one_line(
+    hub, fake_hub, command, endpoint, status
+):
+    fake_hub.set_server()
+    fake_hub.script(endpoint, status)
+
+    code, out, err = hub("server", *command)
+
+    assert code == 1
+    assert out == ""
+    assert lines(err) == [
+        f"hub: the token is valid, but the hub refused the request: http {status}: "
+        f"scripted {status}"
+    ]
+    assert TOKEN not in err
+    checks = fake_hub.seen("GET", "/hub/api/user")
+    assert len(checks) == 1
+    assert checks[0].headers["Authorization"] == f"token {TOKEN}"
+
+
+@pytest.mark.parametrize(("command", "endpoint"), COMMANDS)
+def test_a_token_that_is_valid_only_for_the_check_is_refused_by_the_request(
+    hub, env, fake_hub, command, endpoint
+):
+    fake_hub.set_server()
+    env.setenv("HUB_CLI_TOKEN", LIMITED_TOKEN)
+
+    code, out, err = hub("server", *command)
+
+    assert code == 1
+    assert lines(err) == [
+        "hub: the token is valid, but the hub refused the request: http 403: Forbidden"
+    ]
+    assert LIMITED_TOKEN not in out + err
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refusal_with_no_answer_to_the_token_check_is_as_before(hub, fake_hub, status):
+    fake_hub.script("model", status)
+    fake_hub.script("user", 502)
+
+    code, out, err = hub("server", "ls")
+
+    assert code == 3
+    assert out == ""
+    assert lines(err) == ["hub: the hub refused the token"]
+
+
+@pytest.mark.parametrize("answer", [(403, {"detail": "x"}), (200, {"kind": "user"})])
+def test_a_token_check_that_proves_nothing_is_as_before(hub, fake_hub, answer):
+    fake_hub.script("model", 403)
+    fake_hub.script("user", answer)
+
+    code, out, err = hub("server", "ls")
+
+    assert code == 3
+    assert lines(err) == ["hub: the hub refused the token"]
+
+
+def test_a_refusal_after_a_start_with_a_valid_token_is_exit_1(hub, fake_hub):
+    fake_hub.progress(status=401)
+
+    code, out, err = hub("server", "new", "gpu", "lab:1")
+
+    assert code == 1
+    assert lines(err) == [
+        "hub: the token is valid, but the hub refused the request: http 401: scripted 401"
+    ]
+    assert len(fake_hub.seen("POST")) == 1
+
+
+def test_a_long_start_error_shows_no_part_of_the_token(hub, fake_hub):
+    # The text is cut at 200 characters: the token lies across the cut.
+    fake_hub.script("start", (400, {"message": "x" * 190 + TOKEN}))
+
+    status, out, err = hub("server", "new", "gpu", "lab:1")
+
+    assert status == 1
+    assert TOKEN[:4] not in out + err
+    assert lines(err) == ["hub: http 400: " + "x" * 190 + "***"]
+
+
+def test_a_refused_start_with_no_message_ends_the_line_at_the_status(hub, fake_hub):
+    fake_hub.script("start", (403, {"status": 403, "message": None}))
+
+    status, out, err = hub("server", "new", "gpu", "lab:1")
+
+    assert status == 1
+    assert out == ""
+    assert lines(err) == ["hub: the token is valid, but the hub refused the request: http 403"]
+
+
+def test_the_message_of_the_hub_is_in_the_line_of_a_valid_token(hub, fake_hub):
+    text = "auth has expired for tester, login again"
+    fake_hub.script("model", (403, {"status": 403, "message": text}))
+
+    code, out, err = hub("server", "ls")
+
+    assert code == 1
+    assert out == ""
+    assert lines(err) == [
+        f"hub: the token is valid, but the hub refused the request: http 403: {text}"
+    ]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("body", [{}, {"message": None}, {"message": ""}])
+def test_a_valid_token_and_no_message_ends_the_line_at_the_status(hub, fake_hub, status, body):
+    fake_hub.script("model", (status, {"status": status, **body}))
+
+    code, out, err = hub("server", "ls")
+
+    assert code == 1
+    assert lines(err) == [
+        f"hub: the token is valid, but the hub refused the request: http {status}"
+    ]
+
+
+def test_the_line_of_a_valid_token_has_no_word_on_permission(hub, fake_hub):
+    fake_hub.script("model", 403)
+
+    assert "permission" not in hub("server", "ls")[2]
+
+
+@pytest.mark.parametrize("answer", [(403, {"status": 403, "message": None}), 403])
+def test_the_token_check_of_hub_6_3_and_of_older_hubs_both_refuse(hub, fake_hub, answer):
+    fake_hub.script("model", 403)
+    fake_hub.script("user", answer)
+
+    code, out, err = hub("server", "ls")
+
+    assert code == 3
+    assert lines(err) == ["hub: the hub refused the token"]
+
+
+def test_the_older_refusal_with_a_text_message_refuses_the_token(hub, fake_hub):
+    fake_hub.script("model", 403)
+    fake_hub.script("user", (403, {"status": 403, "message": "Forbidden"}))
+
+    assert hub("server", "ls")[0] == 3
+
+
+def test_a_gateway_refusal_of_the_token_check_proves_nothing(hub, fake_hub):
+    fake_hub.script("model", 403)
+    fake_hub.script("user", (403, {"message": "Forbidden"}))
+
+    code, _, err = hub("server", "ls")
+
+    assert code == 3
+    assert lines(err) == ["hub: the hub refused the token"]
+
+
+def test_the_request_timeout_also_limits_the_token_check(hub, env, fake_hub):
+    import time
+
+    env.setenv("HUB_CLI_REQUEST_TIMEOUT", "0.1")
+    fake_hub.script("model", 403)
+    fake_hub.hold("user")
+    began = time.monotonic()
+
+    code, out, err = hub("server", "ls")
+
+    assert time.monotonic() - began < 3  # the fake hub holds the check for up to 5 seconds
+    assert code == 3
+    assert lines(err) == ["hub: the hub refused the token"]
+
+
+def test_the_token_check_is_one_request_per_refusal(hub, fake_hub):
+    fake_hub.script("model", 403)
+
+    hub("server", "ls")
+
+    assert [r.path for r in fake_hub.seen()][-1].endswith("/prefix/hub/api/user")
+    assert len(fake_hub.seen()) == 2
 
 
 def test_a_wrong_token_is_exit_3(hub, env):

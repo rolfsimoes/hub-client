@@ -1,11 +1,24 @@
 """Async SOCKS5 and TLS transport for HTTP and WebSocket."""
 
 import asyncio
+import functools
+import logging
 import socket
 import ssl
 import struct
 from dataclasses import dataclass
 from urllib.parse import urlsplit
+
+from .settings import settings
+
+logger = logging.getLogger(__name__)
+
+# The names of the system for the options of the keepalive.
+_KEEPALIVE = {
+    "TCP_KEEPIDLE": "connection.keepalive_idle",
+    "TCP_KEEPINTVL": "connection.keepalive_interval",
+    "TCP_KEEPCNT": "connection.keepalive_count",
+}
 
 
 async def read_exactly(reader, size):
@@ -15,7 +28,17 @@ async def read_exactly(reader, size):
         raise ConnectionError("connection closed") from error
 
 
+def _connect_timeout(given):
+    """Return the given timeout, or the option when it is None."""
+    # Read in both cases: a wrong settings file is an error before the connection, not after it.
+    option = settings.get("requests.connect_timeout")
+    return option if given is None else given
+
+
 async def socks5_connect(proxy_host, proxy_port, destination_host, destination_port, timeout=None):
+    """Connect through the proxy. Each step gets `timeout` seconds, or with None the option
+    `requests.connect_timeout`."""
+    timeout = _connect_timeout(timeout)
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection(proxy_host, proxy_port), timeout=timeout
     )
@@ -61,6 +84,12 @@ async def socks5_connect(proxy_host, proxy_port, destination_host, destination_p
         raise
 
 
+@functools.cache
+def _warn_refused(option, value, cause):
+    """Warn once for each value: a command that polls makes many connections."""
+    logger.warning("the system refuses %s = %s: %s", option, value, cause)
+
+
 def _enable_tcp_keepalive(writer) -> None:
     """Without this, an idle websocket (e.g. a terminal session with
     nothing typed for a while) can be silently dropped by a NAT gateway
@@ -68,20 +97,25 @@ def _enable_tcp_keepalive(writer) -> None:
     ever crosses it to keep its connection-tracking entry alive. It also
     means a genuinely dead connection surfaces as an error within a few
     probes instead of hanging forever. Best-effort: not every platform
-    exposes every option, and failures here shouldn't break the caller."""
+    exposes every option, and failures here shouldn't break the caller:
+    a number that the system refuses is a warning, and the others act."""
     sock = writer.get_extra_info("socket") if hasattr(writer, "get_extra_info") else None
     if sock is None:
         return
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        if hasattr(socket, "TCP_KEEPIDLE"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
-        if hasattr(socket, "TCP_KEEPINTVL"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15)
-        if hasattr(socket, "TCP_KEEPCNT"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4)
     except OSError:
-        pass
+        return
+    for name, option in _KEEPALIVE.items():
+        if not hasattr(socket, name):
+            continue
+        value = settings.get(option)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+        except OSError as error:
+            _warn_refused(option, value, error.strerror or str(error))
+        except (OverflowError, TypeError):  # what Python raises depends on the size
+            _warn_refused(option, value, "the number is too large")
 
 
 class _TlsStreamProtocol(asyncio.Protocol):
@@ -115,10 +149,12 @@ class _TlsStreamProtocol(asyncio.Protocol):
 
 @dataclass
 class ConnectionTransport:
+    """With `timeout=None`, each connection takes the option `requests.connect_timeout`."""
+
     socks_host: str | None = None
     socks_port: int | None = None
     ssl_context: ssl.SSLContext | None = None
-    timeout: float = 15.0
+    timeout: float | None = None
 
     async def open_tls(self, url: str):
         parsed = urlsplit(url)
@@ -126,6 +162,7 @@ class ConnectionTransport:
             raise ValueError("URL must use https://")
         if (self.socks_host is None) != (self.socks_port is None):
             raise ValueError("SOCKS5 proxy host or port is missing")
+        timeout = _connect_timeout(self.timeout)
         destination_host = parsed.hostname.encode("idna").decode("ascii")
         destination_port = parsed.port or 443
         context = self.ssl_context or ssl.create_default_context()
@@ -136,8 +173,10 @@ class ConnectionTransport:
                     destination_port,
                     ssl=context,
                     server_hostname=destination_host,
+                    # Without it, asyncio ends the handshake after a time of its own.
+                    ssl_handshake_timeout=timeout,
                 ),
-                timeout=self.timeout,
+                timeout=timeout,
             )
             _enable_tcp_keepalive(writer)
             return reader, writer
@@ -146,7 +185,7 @@ class ConnectionTransport:
             self.socks_port,
             destination_host,
             destination_port,
-            self.timeout,
+            timeout,
         )
         try:
             loop = asyncio.get_running_loop()
@@ -157,7 +196,7 @@ class ConnectionTransport:
                 _TlsStreamProtocol(protocol),
                 context,
                 server_hostname=destination_host,
-                ssl_handshake_timeout=self.timeout,
+                ssl_handshake_timeout=timeout,
             )
             new_writer = asyncio.StreamWriter(new_transport, protocol, reader, loop)
             # asyncio.StreamWriter.__del__ closes its transport. Once this

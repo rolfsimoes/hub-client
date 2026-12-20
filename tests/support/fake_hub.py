@@ -1,6 +1,8 @@
 """A scripted HTTPS JupyterHub API double for package tests (loopback only).
 
-It answers the user model, start, stop and the progress event stream of one user. A test sets
+It answers the user model, start, stop and the progress event stream of one user, and the
+token check `GET /hub/api/user` ("user"). `LIMITED_TOKEN` is valid for that check only: every
+other request with it is refused with a 403. A test sets
 the scripts before it calls the code under test. Every request is recorded in `requests`.
 """
 
@@ -19,9 +21,10 @@ import trustme
 from aiohttp import web
 
 TOKEN = "hub-test-token"
+LIMITED_TOKEN = "limited-hub-token"
 USER = "tester"
-ALREADY_RUNNING = (400, {"message": "Server tester is already running"})
-NOT_RUNNING = (404, {"message": "tester has no server named ''"})
+ALREADY_RUNNING = (400, {"status": 400, "message": "Server tester is already running"})
+NOT_RUNNING = (404, {"status": 404, "message": "tester has no server named ''"})
 
 
 @dataclass
@@ -109,7 +112,7 @@ class FakeHub:
             }
 
     def script(self, endpoint, *entries):
-        """Queue answers for "model", "start" or "stop".
+        """Queue answers for "model", "start", "stop" or "user" (the token check).
 
         An entry is a status, or (status, json body), or None for the normal answer.
         """
@@ -220,6 +223,7 @@ class FakeHub:
     async def _serve(self, context):
         app = web.Application(middlewares=[self._record])
         base = f"{self.prefix}/hub/api/users/{{name}}"
+        app.router.add_get(f"{self.prefix}/hub/api/user", self._whoami)
         app.router.add_get(base, self._model)
         app.router.add_post(base + "/server", self._start)
         app.router.add_delete(base + "/server", self._stop)
@@ -254,6 +258,8 @@ class FakeHub:
     @staticmethod
     def _endpoint(request):
         path = request.path
+        if path.endswith("/hub/api/user"):
+            return "user"
         if path.endswith("/server/progress"):
             return "progress"
         if path.endswith("/server"):
@@ -277,6 +283,21 @@ class FakeHub:
         if isinstance(entry, int):
             return entry, {"status": entry, "message": f"scripted {entry}"}
         return entry
+
+    async def _whoami(self, request):
+        """200 with a name for a valid token. For any other token the answer of JupyterHub 6.3.0:
+        403 with the error body `{"status": 403, "message": null}`. Older versions put a text in
+        `message`: script it with `script("user", (403, {"status": 403, "message": "Forbidden"}))`.
+        """
+        planned = self._planned("user")
+        if planned:
+            return _json(*planned)
+        if request.headers.get("Authorization") not in (
+            f"token {self.token}",
+            f"token {LIMITED_TOKEN}",
+        ):
+            return _json(403, {"status": 403, "message": None})
+        return _json(200, {"name": self.user, "kind": "user", "admin": False})
 
     async def _model(self, request):
         refused = self._refuse(request)

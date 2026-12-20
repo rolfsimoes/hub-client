@@ -95,15 +95,22 @@ def _parse(raw):
     return Registry(default=default, remotes=found)
 
 
+def _open_at_once(path, flags):
+    """Open with no wait for a writer, and never through a symlink."""
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 def _read(path):
     """Return the bytes of the private registry file, None when it is missing."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        handle = open(path, "rb", opener=_open_at_once)
     except FileNotFoundError:
         return None
+    except IsADirectoryError:
+        raise RegistryError(f"the registry file {path} is not a regular file") from None
     except OSError:
         raise RegistryError(f"the registry file {path} cannot be opened (a symlink?)") from None
-    with os.fdopen(fd, "rb") as handle:
+    with handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise RegistryError(f"the registry file {path} is not a regular file")

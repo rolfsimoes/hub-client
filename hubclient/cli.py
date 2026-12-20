@@ -1,4 +1,4 @@
-"""The `hub` command line: `hub [--mask] [--remote NAME] server|remote ls|get|new|set|rm`."""
+"""The `hub` command line: `hub [--mask] [--remote NAME] server|remote|settings VERB`."""
 
 import argparse
 import asyncio
@@ -13,14 +13,19 @@ from datetime import UTC, datetime
 from . import registry, server
 from .http import HttpClient
 from .mask import Mask
+from .settings import SettingsError, settings
 from .transport import ConnectionTransport, build_ssl_context
 
 REFUSED = "hub: the hub refused the token"
-PROGRESS_LIMIT = 600.0
-TIMEOUT = 15.0
-# Defaults of the waits, in seconds. HUB_CLI_RETRY_INTERVAL and HUB_CLI_RETRY_LIMIT replace them.
-PAUSE, INTERVAL, START_LIMIT, POLL, STOP_LIMIT = 2.0, 15.0, 150.0, 2.0, 300.0
-REQUEST_TIMEOUT = 60.0
+# Each wait of a command: the variable that sets it, and the option when the variable is not set.
+WAITS = {
+    "pause": ("HUB_CLI_RETRY_INTERVAL", "requests.pause"),
+    "interval": ("HUB_CLI_RETRY_INTERVAL", "server.start_interval"),
+    "start_limit": ("HUB_CLI_RETRY_LIMIT", "server.start_limit"),
+    "poll": ("HUB_CLI_RETRY_INTERVAL", "server.poll"),
+    "stop_limit": ("HUB_CLI_RETRY_LIMIT", "server.stop_limit"),
+    "timeout": ("HUB_CLI_REQUEST_TIMEOUT", "requests.answer_timeout"),
+}
 
 
 class _Fail(Exception):
@@ -78,7 +83,9 @@ class _Printer:
             self._tokens.append(token)
 
     def _clean(self, line):
-        line = " ".join(str(line).split())
+        return self._hidden(" ".join(str(line).split()))
+
+    def _hidden(self, line):
         for token in self._tokens:
             line = line.replace(token, "***")
         return self.mask.apply(line) if self.mask else line
@@ -86,11 +93,15 @@ class _Printer:
     def out(self, line):
         print(self._clean(line), file=sys.stdout, flush=True)
 
+    def out_as_is(self, line):
+        """Print a line with its spaces as they are, for a path that a person copies."""
+        print(self._hidden(line), file=sys.stdout, flush=True)
+
     def err(self, line):
         print(self._clean(line), file=sys.stderr, flush=True)
 
 
-class _Settings:
+class _Session:
     """What the commands need: the hub URL, the token and the waits."""
 
     def __init__(
@@ -119,11 +130,14 @@ def _parser():
         epilog="Environment: HUB_CLI_URL (a server URL .../user/NAME/; the registry is not read), "
         "HUB_CLI_TOKEN, HUB_CLI_SOCKS_HOST, HUB_CLI_SOCKS_PORT, HUB_CLI_INSECURE_TLS=1, "
         "HUB_CLI_IMAGE, HUB_CLI_REMOTE (the remote to use), HUB_CLI_CONFIG_DIR (the folder of "
-        "the registry), HUB_CLI_REQUEST_TIMEOUT (the deadline of each hub request in seconds, "
-        "default 60). A variable wins over the value of the remote.",
+        "the registry and of the settings file), HUB_CLI_REQUEST_TIMEOUT (the deadline of each hub "
+        "request in seconds). A variable wins over the value of the remote and over the settings "
+        "file.",
     )
     parser.add_argument(
-        "--mask", action="store_true", help="hide user, host, path and address values in output"
+        "--mask",
+        action="store_true",
+        help="hide user, host, path, address and home folder values",
     )
     parser.add_argument(
         "--remote",
@@ -143,6 +157,7 @@ def _parser():
     change.add_argument("image", nargs="?", help="default: HUB_CLI_IMAGE, then the remote's image")
     verbs.add_parser("rm", help="stop the server and wait until it stops")
     _remote_parser(groups)
+    _settings_parser(groups)
     return parser
 
 
@@ -172,6 +187,13 @@ def _remote_parser(groups):
     rm.add_argument("name")
 
 
+def _settings_parser(groups):
+    group = groups.add_parser("settings", help="the options: times, tries and limits")
+    verbs = group.add_subparsers(dest="verb", metavar="VERB", required=True)
+    verbs.add_parser("ls", help="one line per option: its value and where it comes from")
+    verbs.add_parser("new", help="make the settings file, with every option as a comment")
+
+
 def _number(name):
     value = os.environ.get(name)
     if not value:
@@ -193,15 +215,6 @@ def _ask_token(printer, hint="enter one"):
         raise _Fail(2, f"hub: a token is required ({hint})")
     printer.hide(token)
     return token
-
-
-def _folder():
-    """The folder of the registry file."""
-    folder = os.environ.get("HUB_CLI_CONFIG_DIR")
-    if folder:
-        return folder
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "hub-client")
 
 
 def _load(folder):
@@ -242,22 +255,22 @@ def _route(socks_host, socks_port, insecure_tls):
     return host, port, (tls == "1") if tls else insecure_tls
 
 
-def _http(host, port, insecure_tls):
+def _http(host, port, insecure_tls, waits):
     context = build_ssl_context(insecure_tls)
-    return HttpClient(transport=ConnectionTransport(host, port, context, TIMEOUT))
+    return HttpClient(
+        transport=ConnectionTransport(host, port, context),
+        # A longer deadline of a request must not end earlier by silence.
+        idle_limit=max(settings.get("requests.answer_timeout"), waits["timeout"]),
+    )
 
 
 def _waits():
-    interval, limit = _number("HUB_CLI_RETRY_INTERVAL"), _number("HUB_CLI_RETRY_LIMIT")
-    timeout = _number("HUB_CLI_REQUEST_TIMEOUT")
-    return {
-        "pause": PAUSE if interval is None else interval,
-        "interval": INTERVAL if interval is None else interval,
-        "start_limit": START_LIMIT if limit is None else limit,
-        "poll": POLL if interval is None else interval,
-        "stop_limit": STOP_LIMIT if limit is None else limit,
-        "timeout": REQUEST_TIMEOUT if timeout is None else timeout,
-    }
+    """The waits in seconds. A wrong settings file is always found here, before any request."""
+    waits = {}
+    for wait, (variable, name) in WAITS.items():
+        option, given = settings.get(name), _number(variable)
+        waits[wait] = option if given is None else given
+    return waits
 
 
 def _image(args, remote, name=None):
@@ -307,7 +320,8 @@ def _options(model):
     return options if isinstance(options, dict) else {}
 
 
-def _message(body):
+def _message(body, token):
+    """The text of an answer in one line, at most 200 characters, with the token hidden first."""
     text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else str(body)
     try:
         data = json.loads(text)
@@ -315,18 +329,33 @@ def _message(body):
     except ValueError:
         found = None
     found = found if isinstance(found, str) else text
-    return " ".join(found.split())[:200] or "no message from the hub"
+    return " ".join(found.split()).replace(token, "***")[:200] or "no message from the hub"
 
 
-def _http_failure(status, message):
-    if status in (401, 403):
-        return _Refused(3, REFUSED)
-    return _Fail(1, f"hub: http {status}: {message}")
+async def _checked(call, http, url, token, **waits):
+    """Await `call`; an error answer of the hub becomes a command failure.
+
+    On a 401 or 403 the hub tells if it refuses the token or only this request.
+    """
+    try:
+        return await call
+    except server.HubError as error:
+        status, text, message = error.status, error.text, error.message
+    if status not in (401, 403):
+        raise _Fail(1, f"hub: http {status}: {message}")
+    try:
+        valid = await server.token_valid(http, url, token, **waits)
+    except Exception:
+        valid = False  # no proof: the 401 or 403 stands
+    if valid:
+        line = f"hub: the token is valid, but the hub refused the request: http {status}"
+        raise _Fail(1, f"{line}: {text}" if text else line)
+    raise _Refused(3, REFUSED)
 
 
-async def _ls(settings, printer):
+async def _ls(session, printer):
     model = await server.server_model(
-        settings.http, settings.base_url, settings.token, **settings.calls
+        session.http, session.base_url, session.token, **session.calls
     )
     state = _state(model)
     if state == "stopped":
@@ -339,9 +368,9 @@ async def _ls(settings, printer):
     return 0
 
 
-async def _get(settings, printer):
+async def _get(session, printer):
     model = await server.server_model(
-        settings.http, settings.base_url, settings.token, **settings.calls
+        session.http, session.base_url, session.token, **session.calls
     )
     state = _state(model)
     if state == "stopped":
@@ -357,14 +386,14 @@ async def _get(settings, printer):
     return 0
 
 
-async def _follow(settings, printer):
+async def _follow(session, printer):
     """Print the hub's progress lines; return 0 when the server is ready."""
     began = time.monotonic()
     percent = 0
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + PROGRESS_LIMIT
+    deadline = loop.time() + settings.get("server.progress_limit")
     events = server.progress(
-        settings.http, settings.base_url, settings.token, **settings.calls
+        session.http, session.base_url, session.token, **session.calls
     ).__aiter__()
     try:
         while True:
@@ -395,47 +424,49 @@ async def _follow(settings, printer):
         await events.aclose()
 
 
-async def _new(settings, printer, profile, image):
+async def _new(session, printer, profile, image):
     status, body = await server.start(
-        settings.http,
-        settings.base_url,
-        settings.token,
+        session.http,
+        session.base_url,
+        session.token,
         {"profile": profile, "image": image},
-        interval=settings.interval,
-        limit=settings.start_limit,
-        **settings.calls,
+        interval=session.interval,
+        limit=session.start_limit,
+        **session.calls,
     )
     if status == 201:
         printer.out("server: ready")
         return 0
     if status != 202:
-        message = _message(body)
+        message = _message(body, session.token)
         if status == 400 and "already running" in message.lower():
             raise _Fail(1, "hub: the server is already running; use `hub server set` to change it")
-        raise _http_failure(status, message if status >= 400 else "unexpected answer")
-    return await _follow(settings, printer)
+        if status in (401, 403):
+            message = server.hub_message(body)
+        raise server.HubError(status, message if status >= 400 else "unexpected answer")
+    return await _follow(session, printer)
 
 
-async def _rm(settings, printer):
+async def _rm(session, printer):
     model = await server.server_model(
-        settings.http, settings.base_url, settings.token, **settings.calls
+        session.http, session.base_url, session.token, **session.calls
     )
     if model is None:
         printer.out("server: stopped")
         return 0
-    return await _stop(settings, printer)
+    return await _stop(session, printer)
 
 
-async def _stop(settings, printer):
-    status = await server.stop(settings.http, settings.base_url, settings.token, **settings.calls)
+async def _stop(session, printer):
+    status = await server.stop(session.http, session.base_url, session.token, **session.calls)
     if status == 202:
         stopped = await server.wait_stopped(
-            settings.http,
-            settings.base_url,
-            settings.token,
-            settings.poll,
-            settings.stop_limit,
-            **settings.calls,
+            session.http,
+            session.base_url,
+            session.token,
+            session.poll,
+            session.stop_limit,
+            **session.calls,
         )
         if not stopped:
             raise _Fail(1, "hub: the server did not stop in time")
@@ -443,25 +474,25 @@ async def _stop(settings, printer):
     return 0
 
 
-async def _set(settings, printer, profile, image):
+async def _set(session, printer, profile, image):
     model = await server.server_model(
-        settings.http, settings.base_url, settings.token, **settings.calls
+        session.http, session.base_url, session.token, **session.calls
     )
     if model is not None:
-        await _stop(settings, printer)
-    return await _new(settings, printer, profile, image)
+        await _stop(session, printer)
+    return await _new(session, printer, profile, image)
 
 
-async def _run(args, settings, printer, image):
+async def _run(args, session, printer, image):
     if args.verb == "ls":
-        return await _ls(settings, printer)
+        return await _ls(session, printer)
     if args.verb == "get":
-        return await _get(settings, printer)
+        return await _get(session, printer)
     if args.verb == "rm":
-        return await _rm(settings, printer)
+        return await _rm(session, printer)
     if args.verb == "new":
-        return await _new(settings, printer, args.profile, image)
-    return await _set(settings, printer, args.profile, image)
+        return await _new(session, printer, args.profile, image)
+    return await _set(session, printer, args.profile, image)
 
 
 def _choose(args, reg):
@@ -484,22 +515,20 @@ def _choose(args, reg):
 
 def _verify(url, token, route, waits):
     """Check a token with the hub before it is stored."""
-    http = _http(*route)
-    call = server.server_model(http, url, token, pause=waits["pause"], timeout=waits["timeout"])
-    try:
-        asyncio.run(call)
-    except server.HubError as error:
-        raise _http_failure(error.status, error.message) from None
+    http = _http(*route, waits)
+    calls = {"pause": waits["pause"], "timeout": waits["timeout"]}
+    call = server.server_model(http, url, token, **calls)
+    asyncio.run(_checked(call, http, url, token, **calls))
 
 
-def _go(args, settings, printer, image):
-    try:
-        return asyncio.run(_run(args, settings, printer, image))
-    except server.HubError as error:
-        raise _http_failure(error.status, error.message) from None
+def _go(args, session, printer, image):
+    call = _run(args, session, printer, image)
+    return asyncio.run(
+        _checked(call, session.http, session.base_url, session.token, **session.calls)
+    )
 
 
-def _renew(name, remote, reg, folder, settings, printer, waits):
+def _renew(name, remote, reg, folder, session, printer, waits):
     """The hub refused the stored token: ask a new one, check it and store it."""
     if sys.stdin is None or not sys.stdin.isatty():
         raise _Fail(
@@ -513,7 +542,7 @@ def _renew(name, remote, reg, folder, settings, printer, waits):
     )
     remote.token = token
     _save(folder, reg)
-    settings.token = token
+    session.token = token
 
 
 def _server(args, printer):
@@ -524,7 +553,7 @@ def _server(args, printer):
             raise _Fail(2, "hub: --remote cannot be used with HUB_CLI_URL")
         _check_url(url, "HUB_CLI_URL")
     else:
-        folder = _folder()
+        folder = settings.folder()
         reg = _load(folder)
         name = _choose(args, reg)
         remote = reg.remotes[name]
@@ -538,7 +567,7 @@ def _server(args, printer):
         remote.socks_port if remote else None,
         remote.insecure_tls if remote else False,
     )
-    http = _Tracked(_http(host, port, insecure))
+    http = _Tracked(_http(host, port, insecure, waits))
     image = _image(args, remote, name) if args.verb in ("new", "set") else None
     token, stored = os.environ.get("HUB_CLI_TOKEN"), False
     if token:
@@ -548,9 +577,9 @@ def _server(args, printer):
         printer.hide(token)
     else:
         token = _ask_token(printer, "set HUB_CLI_TOKEN or enter one")
-    settings = _Settings(url, token, http, **waits)
+    session = _Session(url, token, http, **waits)
     try:
-        return _go(args, settings, printer, image)
+        return _go(args, session, printer, image)
     except _Refused:
         if not stored:
             raise
@@ -560,8 +589,8 @@ def _server(args, printer):
                 f"hub: the hub refused the token of remote {name} after a change was sent; "
                 f"run `hub remote set {name} --token`",
             ) from None
-        _renew(name, remote, reg, folder, settings, printer, waits)
-        return _go(args, settings, printer, image)
+        _renew(name, remote, reg, folder, session, printer, waits)
+        return _go(args, session, printer, image)
 
 
 def _socks(value):
@@ -638,10 +667,11 @@ def _remote_set(args, reg, folder, printer):
         new.image = args.image
     if args.insecure_tls or args.secure_tls:
         new.insecure_tls = bool(args.insecure_tls)
-    waits = _waits()
+    checked = args.token or args.url
+    waits = _waits() if checked else None
     if args.token:
         new.token = _ask_token(printer)
-    if args.token or args.url:
+    if checked:
         route = _route(new.socks_host, new.socks_port, new.insecure_tls)
         printer.hide(new.token)
         _verify(new.url, new.token, route, waits)
@@ -664,7 +694,7 @@ def _remote_rm(args, reg, folder, printer):
 
 
 def _remote(args, printer):
-    folder = _folder()
+    folder = settings.folder()
     reg = _load(folder)
     if args.mask:
         urls = [r.url for r in reg.remotes.values()] + [getattr(args, "url", None) or ""]
@@ -680,9 +710,29 @@ def _remote(args, printer):
     return _remote_rm(args, reg, folder, printer)
 
 
+def _settings_ls(printer):
+    for name in settings.names():
+        printer.out_as_is(f"{name} = {settings.get(name)}  ({settings.source(name)})")
+    return 0
+
+
+def _settings_new(printer):
+    try:
+        printer.out_as_is(settings.create())
+    except FileExistsError as error:
+        raise _Fail(1, f"hub: {error.filename} exists; it was not changed") from None
+    return 0
+
+
+def _settings(args, printer):
+    return _settings_ls(printer) if args.verb == "ls" else _settings_new(printer)
+
+
 def _execute(args, printer):
     if args.group == "remote":
         return _remote(args, printer)
+    if args.group == "settings":
+        return _settings(args, printer)
     return _server(args, printer)
 
 
@@ -706,11 +756,16 @@ def main(argv=None):
         printer.err("hub: a remote name starts with a-z or 0-9")
         return 2
     args = _parser().parse_args(words)
+    if args.mask:
+        printer.mask = Mask("")  # until the URL of the hub is known
     try:
         return _execute(args, printer)
     except _Fail as failure:
         printer.err(failure.line)
         return failure.status
+    except SettingsError as error:
+        printer.err(f"hub: {error}")
+        return 2
     except TimeoutError:
         printer.err("hub: the hub did not answer")
         return 1

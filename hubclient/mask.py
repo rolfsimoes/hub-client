@@ -1,5 +1,6 @@
-"""Hide site values in text: the user, the hub host, the path prefix and similar values."""
+"""Hide site values in text: the user, the hub host and path, the home folder and others."""
 
+import os
 import re
 from urllib.parse import quote, unquote, urlsplit
 
@@ -37,10 +38,24 @@ def _safe_slug(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
 
 
+def _home_pattern():
+    """The pattern of the home folder, or None without one. `/home/anabel` is not `/home/ana`."""
+    home = os.path.expanduser("~")
+    if not home.strip("/~"):
+        return None
+    # A line may have its runs of spaces made into one.
+    words = r"\s+".join(re.escape(word) for word in re.split(r"\s+", home))
+    return re.compile(rf"(?<![\w.-]){words}(?![\w-]|\.\w)")
+
+
 class Mask:
-    """Replace the values of one hub with `***` in a line of text."""
+    """Replace the values of one hub with `***`, and the home folder with `~`, in a line of text.
+
+    With an empty URL it hides what does not depend on the hub.
+    """
 
     def __init__(self, base_url):
+        self._home = _home_pattern()
         name, host, prefix = _site_parts(base_url)
         user_terms = []
         if name:
@@ -64,4 +79,6 @@ class Mask:
 
     def apply(self, line):
         """Return the line with every known site value replaced."""
+        if self._home:
+            line = self._home.sub("~", line)
         return self._pattern.sub(MASK, line)

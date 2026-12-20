@@ -1,3 +1,4 @@
+import importlib.resources
 import pathlib
 import re
 import tomllib
@@ -8,7 +9,7 @@ pytestmark = pytest.mark.unit
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 REPOSITORY = "https://github.com/rolfsimoes/hub-client"
-RELEASE_VERSION = "0.1.2"
+RELEASE_VERSION = "0.1.3"
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW = WORKFLOWS / "release.yml"
 CHECK = WORKFLOWS / "check.yml"
@@ -345,3 +346,20 @@ def test_check_workflow_passes_the_tag_to_the_unit_tests_through_env():
 def test_pytest_asyncio_knows_the_fixture_loop_scope_option(project):
     # --strict-config rejects the option on pytest-asyncio before 0.24.
     assert "pytest-asyncio>=0.24" in project["optional-dependencies"]["test"]
+
+
+def test_the_defaults_file_is_package_data_of_the_wheel_and_the_sdist(pyproject):
+    data = pyproject["tool"]["setuptools"]["package-data"]
+    assert "defaults.toml" in data["hubclient"]
+    assert "exclude-package-data" not in pyproject["tool"]["setuptools"]
+
+
+def test_the_defaults_file_is_found_through_the_loader_and_is_toml():
+    resource = importlib.resources.files("hubclient").joinpath("defaults.toml")
+    assert resource.is_file()
+    data = tomllib.loads(resource.read_text(encoding="utf-8"))
+    assert data["requests"]["tries"] == 4
+
+
+def test_the_defaults_file_is_inside_the_package_folder():
+    assert (ROOT / "hubclient" / "defaults.toml").is_file()

@@ -165,7 +165,7 @@ async def test_tls_uses_port_443_when_url_omits_port(monkeypatch):
     reader, writer = FakeReader(), FakeWriter()
     calls = []
 
-    async def open_connection(host, port, ssl, server_hostname):
+    async def open_connection(host, port, ssl, server_hostname, ssl_handshake_timeout=None):
         calls.append((host, port, server_hostname))
         return reader, writer
 
@@ -178,7 +178,7 @@ async def test_tls_uses_port_443_when_url_omits_port(monkeypatch):
 async def test_tls_uses_explicit_url_port(monkeypatch):
     calls = []
 
-    async def open_connection(host, port, ssl, server_hostname):
+    async def open_connection(host, port, ssl, server_hostname, ssl_handshake_timeout=None):
         calls.append((host, port))
         return FakeReader(), FakeWriter()
 
@@ -202,7 +202,7 @@ async def test_tls_rejects_socks_port_without_host():
 async def test_tls_normalizes_unicode_hostname_with_idna(monkeypatch):
     calls = []
 
-    async def open_connection(host, port, ssl, server_hostname):
+    async def open_connection(host, port, ssl, server_hostname, ssl_handshake_timeout=None):
         calls.append(host)
         return FakeReader(), FakeWriter()
 
